@@ -12,3 +12,4 @@ stemsplits-model = { path = "../stemsplits-model" }
 stemsplits-htdemucs = { path = "../stemsplits-htdemucs" }
 stemsplits-stft = { path = "../stemsplits-stft" }
 wasm-bindgen = "=0.2.128"
+js-sys = "=0.3.105"

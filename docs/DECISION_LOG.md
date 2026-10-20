@@ -31,13 +31,27 @@ That peak was in the frequency DConv of the last decoder layer.
 - Each GEMM call keeps its shape. The native output therefore keeps its bits
   for each thread count, as the WASM output does.
 
+### Decision: widen one tensor at a time
+
+- The f16 blob held 80 MiB, and its f32 copy held 160 MiB more, while the
+  model took a third copy of each tensor. After the activation change, this
+  load set the peak of the WASM memory.
+- `Weights` keeps the blob as stored. `tensor` widens one tensor when the
+  model asks for it, and the model takes that vector without a copy.
+- `Separator::new` takes the `Uint8Array` of the weights. `Weights` reads
+  each tensor from it with a reader, so the WASM memory holds one tensor of
+  the blob at a time.
+- f16 widens to the f32 of the same value, so the weights and the output
+  bits stay the same.
+
 ### Result
 
 - The peak of live heap bytes above the model fell from 450.2 MiB to
   125.4 MiB. The peak is now in a transformer feed-forward, and the eight
   skips are 88.5 MiB of it.
-- The WASM memory after five segments fell from 681.1 MiB to 335.2 MiB. The
-  model load now sets this figure.
+- The WASM memory after five segments fell from 681.1 MiB to 335.2 MiB with
+  the activation change, and to 332.4 MiB with the load change. After the
+  load, it is 169.3 MiB, against 334.1 MiB before.
 - Five segments gave the same output bits as before, in WASM and in the
   native build with one and two threads. Four of the segments are real
   music. The measurements are in [`BENCHMARKS.md`](BENCHMARKS.md), "WASM

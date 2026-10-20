@@ -106,9 +106,13 @@ the model during one segment, from a counting allocator, with one thread.
 | --- | ---: | ---: | ---: |
 | `b6eb249` | 334.1 MiB | 681.1 MiB | 450.2 MiB |
 | each activation kept once | 335.2 MiB | 335.2 MiB | 125.4 MiB |
+| each tensor widened alone | 169.3 MiB | 332.4 MiB | 125.4 MiB |
 
 - Each change gave the output bits of `b6eb249` for the five segments, in
   WASM and in the native build with one and two threads.
+- After the load, the native build has 244.5 MiB of live heap at its peak,
+  against 324.6 MiB before. A counting allocator in WASM gave 288.2 MiB
+  live at the peak of a segment, in 332.4 MiB of memory.
 - The WASM output is −119.6 to −122.2 dB from the native output for the five
   segments. The largest sample difference is 3.0e-6.
 

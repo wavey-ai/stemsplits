@@ -148,8 +148,9 @@ plan and overlap-add seam. Sample output is described in `samples/README.md`.
 
 `stemsplits-wasm` compiles the forward pass to WASM with SIMD128. On wasm32,
 the GEMM is a Rust kernel. It uses the same blocks and the same accumulation
-order as the C kernel. The browser loads the f16 weight bundle and widens
-the weights to f32. The compute is f32.
+order as the C kernel. The browser loads the f16 weight bundle. The model
+copies one tensor at a time from that JavaScript buffer and widens it to
+f32. The compute is f32.
 
 `browser/local.mjs` gives three functions:
 
@@ -162,7 +163,7 @@ the weights to f32. The compute is f32.
   `session.accept_samples` in plan order. The plan and the seam are the same
   as for the cloud service. The segments are f32 samples, not Opus.
 
-Each worker uses about 335 MiB of WASM memory. The model load sets this peak.
+Each worker uses about 332 MiB of WASM memory. A segment sets this peak.
 
 Make the f16 bundle from the f32 bundle:
 
