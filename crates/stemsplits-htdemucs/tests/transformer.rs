@@ -17,7 +17,7 @@ fn cross_transformer_matches_the_reference() {
 
     let x = load_reference("input_crosstransformer_x");
     let xt = load_reference("input_crosstransformer_t");
-    let (out_x, out_t) = transformer.forward(&x, &xt);
+    let (out_x, out_t) = transformer.forward(x, xt);
 
     compare(
         &out_x,

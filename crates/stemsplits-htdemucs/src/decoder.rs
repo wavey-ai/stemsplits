@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 
 use crate::dconv::DConv;
-use crate::ops::{conv_transpose1d, conv_transpose2d, gelu, glu};
+use crate::ops::{add_in_place, conv_transpose1d, conv_transpose2d, gelu, ConvWeights};
 use crate::tensor::Tensor;
 use stemsplits_model::Weights;
 
@@ -18,8 +18,7 @@ pub struct DecLayer {
     conv_tr_weight: Vec<f32>,
     conv_tr_bias: Vec<f32>,
     dconv: DConv,
-    rewrite_weight: Vec<f32>,
-    rewrite_bias: Vec<f32>,
+    rewrite: ConvWeights,
     pad: usize,
 }
 
@@ -27,7 +26,7 @@ fn load(weights: &Weights, name: &str) -> Result<Vec<f32>> {
     weights
         .tensor(name)
         .with_context(|| format!("missing weight {name}"))
-        .map(|tensor| tensor.data().to_vec())
+        .map(|tensor| tensor.into_data())
 }
 
 impl DecLayer {
@@ -46,39 +45,34 @@ impl DecLayer {
             conv_tr_weight: load(weights, &format!("{prefix}.conv_tr.weight"))?,
             conv_tr_bias: load(weights, &format!("{prefix}.conv_tr.bias"))?,
             dconv: DConv::load(weights, &format!("{prefix}.dconv"), chin, compress, depth)?,
-            rewrite_weight: load(weights, &format!("{prefix}.rewrite.weight"))?,
-            rewrite_bias: load(weights, &format!("{prefix}.rewrite.bias"))?,
+            rewrite: ConvWeights::new(
+                &load(weights, &format!("{prefix}.rewrite.weight"))?,
+                load(weights, &format!("{prefix}.rewrite.bias"))?,
+            ),
             pad: 2,
         })
     }
 
     /// `x` is the decoder input, `skip` the matching encoder output. `length`
     /// is the time branch's target; the frequency branch ignores it.
-    pub fn forward(&self, x: &Tensor, skip: &Tensor, length: usize) -> Tensor {
-        let x = add(x, skip);
-        let y = glu(&conv_rewrite(
-            &x,
-            &self.rewrite_weight,
-            &self.rewrite_bias,
-            self.freq,
-        ));
+    pub fn forward(&self, mut x: Tensor, skip: Tensor, length: usize) -> Tensor {
+        assert_eq!(x.shape, skip.shape, "decoder skip shape");
+        add_in_place(&mut x, &skip);
+        drop(skip);
+        // The 3x3 or three-tap rewrite convolution and its GLU, `norm1`
+        // being an identity.
+        let y = if self.freq {
+            self.rewrite.conv2d_glu(&x, (3, 3), (1, 1), (1, 1))
+        } else {
+            self.rewrite.conv1d_glu(&x, 3, 1, (1, 1), 1)
+        };
+        drop(x);
 
         let y = if self.freq {
-            let batch = y.dim(0);
-            let channels = y.dim(1);
-            let frequency = y.dim(2);
-            let time = y.dim(3);
-            let flattened = Tensor::new(
-                vec![batch * frequency, channels, time],
-                permute_0213(&y).data,
-            );
-            let convolved = self.dconv.forward(&flattened);
-            unpermute_0213(&Tensor::new(
-                vec![batch, frequency, channels, time],
-                convolved.data,
-            ))
+            // The reference flattens frequency into the batch for the DConv.
+            self.dconv.forward_rows(y)
         } else {
-            self.dconv.forward(&y)
+            self.dconv.forward(y)
         };
 
         let out_channels = self.conv_tr_bias.len();
@@ -91,7 +85,8 @@ impl DecLayer {
                 (8, 1),
                 (4, 1),
             );
-            crop_frequency(&z, self.pad)
+            drop(y);
+            crop_frequency(z, self.pad)
         } else {
             let z = conv_transpose1d(
                 &y,
@@ -101,104 +96,79 @@ impl DecLayer {
                 8,
                 4,
             );
-            crop_time(&z, self.pad, length)
+            drop(y);
+            crop_time(z, self.pad, length)
         };
         if self.last {
             z
         } else {
-            gelu(&z)
+            gelu(z)
         }
     }
 }
 
-/// The 1x1 or 3x3 rewrite convolution, `norm1` being an identity.
-fn conv_rewrite(x: &Tensor, weight: &[f32], bias: &[f32], freq: bool) -> Tensor {
-    let out_channels = bias.len();
-    if freq {
-        crate::ops::conv2d(x, weight, bias, out_channels, (3, 3), (1, 1), (1, 1))
-    } else {
-        crate::ops::conv1d(x, weight, bias, out_channels, 3, 1, 1, 1)
-    }
-}
-
-fn crop_frequency(x: &Tensor, pad: usize) -> Tensor {
+/// Removes `pad` rows from each end of the frequency axis, in place. Each
+/// row moves to an earlier position, so the rows move in order.
+fn crop_frequency(mut x: Tensor, pad: usize) -> Tensor {
     let batch = x.dim(0);
     let channels = x.dim(1);
     let height = x.dim(2);
     let width = x.dim(3);
     let out_height = height - 2 * pad;
-    let mut output = Tensor::zeros(vec![batch, channels, out_height, width]);
-    for index in 0..batch {
-        for channel in 0..channels {
-            for row in 0..out_height {
-                let source = ((index * channels + channel) * height + row + pad) * width;
-                let destination = ((index * channels + channel) * out_height + row) * width;
-                output.data[destination..(destination + width)]
-                    .copy_from_slice(&x.data[source..(source + width)]);
-            }
-        }
+    for plane in 0..batch * channels {
+        let source = (plane * height + pad) * width;
+        let destination = plane * out_height * width;
+        x.data
+            .copy_within(source..source + out_height * width, destination);
     }
-    output
+    x.data.truncate(batch * channels * out_height * width);
+    x.data.shrink_to_fit();
+    x.shape[2] = out_height;
+    x
 }
 
-fn crop_time(x: &Tensor, pad: usize, length: usize) -> Tensor {
+/// Keeps `length` positions of each channel from position `pad`, in place.
+fn crop_time(mut x: Tensor, pad: usize, length: usize) -> Tensor {
     let batch = x.dim(0);
     let channels = x.dim(1);
     let time = x.dim(2);
-    let mut output = Tensor::zeros(vec![batch, channels, length]);
-    for index in 0..batch {
-        for channel in 0..channels {
-            let source = (index * channels + channel) * time + pad;
-            let destination = (index * channels + channel) * length;
-            output.data[destination..(destination + length)]
-                .copy_from_slice(&x.data[source..(source + length)]);
-        }
+    for plane in 0..batch * channels {
+        let source = plane * time + pad;
+        x.data.copy_within(source..source + length, plane * length);
     }
-    output
+    x.data.truncate(batch * channels * length);
+    x.data.shrink_to_fit();
+    x.shape[2] = length;
+    x
 }
 
-fn add(a: &Tensor, b: &Tensor) -> Tensor {
-    assert_eq!(a.shape, b.shape, "decoder skip shape");
-    Tensor {
-        shape: a.shape.clone(),
-        data: a.data.iter().zip(&b.data).map(|(l, r)| l + r).collect(),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn permute_0213(x: &Tensor) -> Tensor {
-    let batch = x.dim(0);
-    let channels = x.dim(1);
-    let frequency = x.dim(2);
-    let time = x.dim(3);
-    let mut output = Tensor::zeros(vec![batch, frequency, channels, time]);
-    for b in 0..batch {
-        for c in 0..channels {
-            for f in 0..frequency {
-                for t in 0..time {
-                    output.data[((b * frequency + f) * channels + c) * time + t] =
-                        x.data[((b * channels + c) * frequency + f) * time + t];
+    #[test]
+    fn crops_in_place_keep_the_middle_of_each_plane() {
+        let x = Tensor::new(vec![2, 3, 9, 4], (0..216).map(|v| v as f32).collect());
+        let cropped = crop_frequency(x.clone(), 2);
+        assert_eq!(cropped.shape, vec![2, 3, 5, 4]);
+        for plane in 0..6 {
+            for row in 0..5 {
+                for w in 0..4 {
+                    assert_eq!(
+                        cropped.data[(plane * 5 + row) * 4 + w],
+                        x.data[(plane * 9 + row + 2) * 4 + w]
+                    );
                 }
             }
         }
-    }
-    output
-}
-
-fn unpermute_0213(x: &Tensor) -> Tensor {
-    let batch = x.dim(0);
-    let frequency = x.dim(1);
-    let channels = x.dim(2);
-    let time = x.dim(3);
-    let mut output = Tensor::zeros(vec![batch, channels, frequency, time]);
-    for b in 0..batch {
-        for f in 0..frequency {
-            for c in 0..channels {
-                for t in 0..time {
-                    output.data[((b * channels + c) * frequency + f) * time + t] =
-                        x.data[((b * frequency + f) * channels + c) * time + t];
-                }
-            }
+        let x = Tensor::new(vec![1, 3, 20], (0..60).map(|v| v as f32).collect());
+        let cropped = crop_time(x.clone(), 2, 15);
+        assert_eq!(cropped.shape, vec![1, 3, 15]);
+        for plane in 0..3 {
+            assert_eq!(
+                &cropped.data[plane * 15..(plane + 1) * 15],
+                &x.data[plane * 20 + 2..plane * 20 + 17]
+            );
         }
     }
-    output
 }

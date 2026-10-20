@@ -180,6 +180,11 @@ impl<'a> Tensor<'a> {
     pub fn data(&self) -> &'a [f32] {
         self.data
     }
+
+    /// The weights as an owned vector.
+    pub fn into_data(self) -> Vec<f32> {
+        self.data.to_vec()
+    }
 }
 
 /// The blob is little-endian f32; on the supported targets that is the native

@@ -90,6 +90,41 @@ The two browsers gave the same 16-bit stems, byte for byte. The sum of the
 browser stems was −31.4 dB from the mix. The sum of the cloud stems for the
 same mix, with Opus in both directions, was −17.6 dB from the mix.
 
+## WASM memory
+
+Recorded 2026-10-20 on an Apple M1 Mac with 8 cores, in Node 26. Other jobs
+held the load average of the machine between 60 and 200 during these runs.
+The inputs are the seeded segment of the `segment` example and four 7.8 s
+segments of real music, decoded from 44.1 kHz MP3 with ffmpeg.
+
+`memory_bytes()` gives the size of the WASM memory. WASM memory does not
+shrink, so the size after a segment is the peak of the load and of each
+segment before it. The native figure is the peak of live heap bytes above
+the model during one segment, from a counting allocator, with one thread.
+
+| build | after the load | after five segments | native, above the model |
+| --- | ---: | ---: | ---: |
+| `b6eb249` | 334.1 MiB | 681.1 MiB | 450.2 MiB |
+| each activation kept once | 335.2 MiB | 335.2 MiB | 125.4 MiB |
+
+- Each change gave the output bits of `b6eb249` for the five segments, in
+  WASM and in the native build with one and two threads.
+- The WASM output is −119.6 to −122.2 dB from the native output for the five
+  segments. The largest sample difference is 3.0e-6.
+
+Speed, with A and B in turn and one Node process for each run of five
+segments. Instructions retired, cycles and user time come from
+`/usr/bin/time -l`. A ratio below 1 is a gain for the change.
+
+| change | runs | instructions | cycles | user time |
+| --- | ---: | ---: | ---: | ---: |
+| each activation kept once | 2 | 0.975 | 0.938 | 0.945 |
+
+The browser package of BITNEEDLE was built from `cf999d0`. On WASM, `b6eb249`
+gives the output bits of `cf999d0` for the five segments. Its CPU time for
+each segment is 0.916 ± 0.034 of the time of `cf999d0`, over ten pairs in one
+process.
+
 ## Graviton2
 
 Recorded 2026-10-02. The host is an m6g.large (Graviton2, Neoverse N1, two

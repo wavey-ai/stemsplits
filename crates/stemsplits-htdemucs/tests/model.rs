@@ -18,8 +18,8 @@ fn decoder_0_matches_the_reference() {
     let weights = load_bundle();
     let layer = DecLayer::load(&weights, "decoder.0", true, false, 384, 8, 2).unwrap();
     let output = layer.forward(
-        &load_reference("input_decoder_0_x"),
-        &load_reference("input_decoder_0_skip"),
+        load_reference("input_decoder_0_x"),
+        load_reference("input_decoder_0_skip"),
         0,
     );
     compare(&output, &load_reference("decoder_0_z"), "decoder.0");
@@ -31,8 +31,8 @@ fn time_decoder_0_matches_the_reference() {
     let weights = load_bundle();
     let layer = DecLayer::load(&weights, "tdecoder.0", false, false, 384, 8, 2).unwrap();
     let output = layer.forward(
-        &load_reference("input_tdecoder_0_x"),
-        &load_reference("input_tdecoder_0_skip"),
+        load_reference("input_tdecoder_0_x"),
+        load_reference("input_tdecoder_0_skip"),
         5_375,
     );
     compare(&output, &load_reference("tdecoder_0_z"), "tdecoder.0");
@@ -46,7 +46,7 @@ fn full_model_matches_the_reference_stems() {
 
     let magnitude = load_reference("mag");
     let waveform = load_reference("input");
-    let (frequency, time) = model.forward(&magnitude, &waveform);
+    let (frequency, time) = model.forward(magnitude, waveform);
     assert_eq!(frequency.shape, vec![1, 16, 2048, 336]);
     assert_eq!(time.shape, vec![1, 8, 343_980]);
 

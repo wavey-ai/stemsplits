@@ -11,14 +11,10 @@ use crate::tensor::Tensor;
 
 const FRAC_1_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// `F.gelu`, the exact (`approximate = "none"`) form.
-pub fn gelu(x: &Tensor) -> Tensor {
-    let mut data = x.data.clone();
-    crate::matmul::parallel_chunks(&mut data, gelu_in_place);
-    Tensor {
-        shape: x.shape.clone(),
-        data,
-    }
+/// `F.gelu`, the exact (`approximate = "none"`) form, in place.
+pub fn gelu(mut x: Tensor) -> Tensor {
+    crate::matmul::parallel_chunks(&mut x.data, gelu_in_place);
+    x
 }
 
 fn gelu_one(value: f32) -> f32 {
@@ -421,37 +417,49 @@ pub(crate) mod glibc_exp {
 
 /// `F.glu(x, dim = 1)`: `a * sigmoid(b)` where the channel axis is split in
 /// half. Works for any rank; the channel axis is the second.
-pub fn glu(x: &Tensor) -> Tensor {
+///
+/// The result goes over the first half of the channels, and the buffer then
+/// shrinks to the result.
+pub fn glu(mut x: Tensor) -> Tensor {
     let batch = x.dim(0);
     let channels = x.dim(1);
     let half = channels / 2;
     let spatial: usize = x.shape[2..].iter().product();
-    let mut shape = x.shape.clone();
-    shape[1] = half;
-    let mut output = Tensor::zeros(shape);
+    // `sigmoid` with its exponentials taken together, a block at a time.
+    let mut gate = [0.0f32; 256];
     for index in 0..batch {
         for channel in 0..half {
             let a = (index * channels + channel) * spatial;
             let b = (index * channels + channel + half) * spatial;
+            // The destination is at or before `a` and before every later
+            // source, so each block is read before it is overwritten.
             let destination = (index * half + channel) * spatial;
-            // `sigmoid` with its exponentials taken together.
-            let gate = &mut output.data[destination..destination + spatial];
-            for (value, &b) in gate.iter_mut().zip(&x.data[b..b + spatial]) {
-                *value = -b;
-            }
-            exp_in_place(gate);
-            for (value, &a) in gate.iter_mut().zip(&x.data[a..a + spatial]) {
-                *value = a * (1.0 / (1.0 + *value));
+            let mut offset = 0;
+            while offset < spatial {
+                let count = gate.len().min(spatial - offset);
+                let gate = &mut gate[..count];
+                for (value, &b) in gate.iter_mut().zip(&x.data[b + offset..b + offset + count]) {
+                    *value = -b;
+                }
+                exp_in_place(gate);
+                for (position, value) in gate.iter_mut().enumerate() {
+                    *value = x.data[a + offset + position] * (1.0 / (1.0 + *value));
+                }
+                x.data[destination + offset..destination + offset + count].copy_from_slice(gate);
+                offset += count;
             }
         }
     }
-    output
+    x.data.truncate(batch * half * spatial);
+    x.data.shrink_to_fit();
+    x.shape[1] = half;
+    x
 }
 
 /// `nn.GroupNorm`: normalise over each group's channels and all spatial
-/// positions, then scale per channel. Used with one group by DConv, so the
-/// whole channel axis and the time axis share a statistic.
-pub fn group_norm(x: &Tensor, groups: usize, weight: &[f32], bias: &[f32], eps: f32) -> Tensor {
+/// positions, then scale per channel, in place. Used with one group by
+/// DConv, so the whole channel axis and the time axis share a statistic.
+pub fn group_norm(mut x: Tensor, groups: usize, weight: &[f32], bias: &[f32], eps: f32) -> Tensor {
     let batch = x.dim(0);
     let channels = x.dim(1);
     assert_eq!(
@@ -462,84 +470,70 @@ pub fn group_norm(x: &Tensor, groups: usize, weight: &[f32], bias: &[f32], eps: 
     let per_group = channels / groups;
     let spatial: usize = x.shape[2..].iter().product();
     let count = (per_group * spatial) as f32;
-    let mut output = x.clone();
     for index in 0..batch {
         for group in 0..groups {
             let base = index * channels + group * per_group;
+            let values = &mut x.data[base * spatial..(base + per_group) * spatial];
             let mut sum = 0.0f64;
-            for channel in 0..per_group {
-                let start = (base + channel) * spatial;
-                for offset in 0..spatial {
-                    sum += x.data[start + offset] as f64;
-                }
+            for value in values.iter() {
+                sum += *value as f64;
             }
             let mean = (sum / count as f64) as f32;
             let mut variance = 0.0f64;
-            for channel in 0..per_group {
-                let start = (base + channel) * spatial;
-                for offset in 0..spatial {
-                    let delta = x.data[start + offset] - mean;
-                    variance += (delta * delta) as f64;
-                }
+            for value in values.iter() {
+                let delta = *value - mean;
+                variance += (delta * delta) as f64;
             }
             let inverse = 1.0 / ((variance / count as f64) as f32 + eps).sqrt();
-            for channel in 0..per_group {
+            for (channel, plane) in values.chunks_mut(spatial).enumerate() {
                 let global = group * per_group + channel;
-                let scale = weight[global];
-                let shift = bias[global];
-                let start = (base + channel) * spatial;
-                for offset in 0..spatial {
-                    output.data[start + offset] =
-                        (x.data[start + offset] - mean) * inverse * scale + shift;
+                let (scale, shift) = (weight[global], bias[global]);
+                for value in plane {
+                    *value = (*value - mean) * inverse * scale + shift;
                 }
             }
         }
     }
-    output
+    x
 }
 
 /// `MyGroupNorm(1, channels)` on a `[B, T, C]` sequence: transpose to
 /// `[B, C, T]`, normalise over all channels and time per sample, scale per
-/// channel, transpose back. The transformer's `norm_out` is this.
-pub fn group_norm_sequence(x: &Tensor, weight: &[f32], bias: &[f32], eps: f32) -> Tensor {
+/// channel, transpose back, in place. The transformer's `norm_out` is this.
+pub fn group_norm_sequence(mut x: Tensor, weight: &[f32], bias: &[f32], eps: f32) -> Tensor {
     let batch = x.dim(0);
     let time = x.dim(1);
     let channels = x.dim(2);
     assert_eq!(weight.len(), channels);
     let count = (time * channels) as f64;
-    let mut output = x.clone();
-    for index in 0..batch {
-        let base = index * time * channels;
+    for values in x.data.chunks_mut(time * channels).take(batch) {
         let mut sum = 0.0f64;
-        for offset in 0..(time * channels) {
-            sum += x.data[base + offset] as f64;
+        for value in values.iter() {
+            sum += *value as f64;
         }
         let mean = sum / count;
         let mut variance = 0.0f64;
-        for offset in 0..(time * channels) {
-            let delta = x.data[base + offset] as f64 - mean;
+        for value in values.iter() {
+            let delta = *value as f64 - mean;
             variance += delta * delta;
         }
         variance /= count;
         let inverse = 1.0 / ((variance as f32) + eps).sqrt();
-        for t in 0..time {
-            for c in 0..channels {
-                let offset = base + t * channels + c;
-                let normalised = (x.data[offset] - mean as f32) * inverse;
-                output.data[offset] = normalised * weight[c] + bias[c];
+        for row in values.chunks_mut(channels) {
+            for (c, value) in row.iter_mut().enumerate() {
+                let normalised = (*value - mean as f32) * inverse;
+                *value = normalised * weight[c] + bias[c];
             }
         }
     }
-    output
+    x
 }
 
-/// `nn.LayerNorm` over the last axis, with affine weight and bias.
-pub fn layer_norm(x: &Tensor, weight: &[f32], bias: &[f32], eps: f32) -> Tensor {
+/// `nn.LayerNorm` over the last axis, with affine weight and bias, in place.
+pub fn layer_norm(mut x: Tensor, weight: &[f32], bias: &[f32], eps: f32) -> Tensor {
     let features = *x.shape.last().unwrap();
     assert_eq!(weight.len(), features);
-    let rows = x.numel() / features;
-    let mut output = x.clone();
-    crate::matmul::parallel_rows(&mut output.data, features, |chunk| {
+    crate::matmul::parallel_rows(&mut x.data, features, |chunk| {
         for row in chunk.chunks_mut(features) {
             let mut mean = 0.0f64;
             for value in row.iter() {
@@ -558,8 +552,7 @@ pub fn layer_norm(x: &Tensor, weight: &[f32], bias: &[f32], eps: f32) -> Tensor 
             }
         }
     });
-    let _ = rows;
-    output
+    x
 }
 
 /// `nn.Linear` over the last axis: `x @ weight^T + bias`.
@@ -627,40 +620,278 @@ fn linear_transposed(x: &Tensor, transposed: &[f32], bias: &[f32]) -> Tensor {
     Tensor::new(shape, data)
 }
 
-/// LayerScale with `channel_last = True`: `x` is `[B, T, C]` and the scale
-/// multiplies the last axis. The transformer's gamma uses this form.
-pub fn layer_scale_last(x: &Tensor, scale: &[f32]) -> Tensor {
+/// `x + y * scale` in place, with `scale` over the last axis of `[B, T, C]`:
+/// LayerScale with `channel_last = True` and its residual add. The
+/// transformer's gamma uses this form.
+pub fn add_scaled_last(x: &mut Tensor, y: &Tensor, scale: &[f32]) {
     let channels = *x.shape.last().unwrap();
     assert_eq!(scale.len(), channels);
-    let rows = x.numel() / channels;
-    let mut output = x.clone();
-    for row in 0..rows {
-        for channel in 0..channels {
-            output.data[row * channels + channel] *= scale[channel];
+    assert_eq!(x.shape, y.shape, "residual shape");
+    for (row, other) in x.data.chunks_mut(channels).zip(y.data.chunks(channels)) {
+        for ((value, &y), &factor) in row.iter_mut().zip(other).zip(scale) {
+            *value += y * factor;
         }
     }
-    output
 }
 
-/// LayerScale with `channel_last = False`: `x` is `[B, C, ...]` and the scale
-/// multiplies the second axis. DConv uses this form.
-pub fn layer_scale(x: &Tensor, scale: &[f32]) -> Tensor {
+/// `x + y * scale` in place, with `scale` over the second axis of
+/// `[B, C, ...]`: LayerScale with `channel_last = False` and its residual add.
+/// DConv uses this form.
+pub fn add_scaled(x: &mut Tensor, y: &Tensor, scale: &[f32]) {
     let channels = x.dim(1);
     assert_eq!(scale.len(), channels);
+    assert_eq!(x.shape, y.shape, "residual shape");
     let spatial: usize = x.shape[2..].iter().product();
-    let batch = x.dim(0);
-    let mut output = x.clone();
-    for index in 0..batch {
-        for channel in 0..channels {
-            let start = (index * channels + channel) * spatial;
-            let factor = scale[channel];
-            for offset in 0..spatial {
-                output.data[start + offset] *= factor;
+    let planes = x.data.chunks_mut(spatial).zip(y.data.chunks(spatial));
+    for (plane, (values, other)) in planes.enumerate() {
+        let factor = scale[plane % channels];
+        for (value, &y) in values.iter_mut().zip(other) {
+            *value += y * factor;
+        }
+    }
+}
+
+/// `x + y` in place.
+pub fn add_in_place(x: &mut Tensor, y: &Tensor) {
+    assert_eq!(x.shape, y.shape, "residual shape");
+    for (value, &y) in x.data.iter_mut().zip(&y.data) {
+        *value += y;
+    }
+}
+
+/// A convolution's weight in the matrix kernel's input layout,
+/// `[in_channels * taps, out_channels]`, and its bias.
+pub(crate) struct ConvWeights {
+    transposed: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+/// How a convolution writes each tile of its matrix product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    /// Each output channel: the sum plus the bias.
+    Plain,
+    /// `F.glu` of the plain output over the channel axis, so the output has
+    /// half the channels.
+    Glu,
+}
+
+impl ConvWeights {
+    /// `weight` is `[out_channels, in_channels, taps...]`.
+    pub(crate) fn new(weight: &[f32], bias: Vec<f32>) -> Self {
+        assert!(!bias.is_empty(), "convolution output channels");
+        assert_eq!(weight.len() % bias.len(), 0, "convolution weight shape");
+        let columns = weight.len() / bias.len();
+        Self {
+            transposed: transpose_weight(weight, columns, bias.len()),
+            bias,
+        }
+    }
+
+    pub(crate) fn out_channels(&self) -> usize {
+        self.bias.len()
+    }
+
+    /// `conv1d` with this weight. `padding` is `(left, right)`.
+    pub(crate) fn conv1d(
+        &self,
+        x: &Tensor,
+        kernel: usize,
+        stride: usize,
+        padding: (usize, usize),
+        dilation: usize,
+    ) -> Tensor {
+        conv1d_columns(
+            x,
+            &self.transposed,
+            &self.bias,
+            (kernel, stride, dilation),
+            padding,
+            Store::Plain,
+        )
+    }
+
+    /// `glu(conv1d(x))` without the full convolution output.
+    pub(crate) fn conv1d_glu(
+        &self,
+        x: &Tensor,
+        kernel: usize,
+        stride: usize,
+        padding: (usize, usize),
+        dilation: usize,
+    ) -> Tensor {
+        conv1d_columns(
+            x,
+            &self.transposed,
+            &self.bias,
+            (kernel, stride, dilation),
+            padding,
+            Store::Glu,
+        )
+    }
+
+    /// `conv2d` with this weight.
+    pub(crate) fn conv2d(
+        &self,
+        x: &Tensor,
+        kernel: (usize, usize),
+        stride: (usize, usize),
+        pad: (usize, usize),
+    ) -> Tensor {
+        conv2d_columns(
+            x,
+            &self.transposed,
+            &self.bias,
+            kernel,
+            stride,
+            pad,
+            Store::Plain,
+        )
+    }
+
+    /// `glu(conv2d(x))` without the full convolution output.
+    pub(crate) fn conv2d_glu(
+        &self,
+        x: &Tensor,
+        kernel: (usize, usize),
+        stride: (usize, usize),
+        pad: (usize, usize),
+    ) -> Tensor {
+        conv2d_columns(
+            x,
+            &self.transposed,
+            &self.bias,
+            kernel,
+            stride,
+            pad,
+            Store::Glu,
+        )
+    }
+
+    /// `glu(conv2d(x))` for a 1x1 `conv2d` of `[B, C, H, W]` with `2 * C`
+    /// outputs, written over `x`. Each output position reads only its own
+    /// input position, and each matrix product covers the positions of one
+    /// tile of `conv2d`, so the sums are the sums of `conv2d`.
+    pub(crate) fn conv2d_1x1_glu_in_place(&self, x: &mut Tensor) {
+        let (channels, height, width) = (x.dim(1), x.dim(2), x.dim(3));
+        let tile = conv2d_tile_rows(width, channels, height) * width;
+        self.pointwise_glu_in_place(x, tile);
+    }
+
+    /// `glu(conv1d(x))` for a `conv1d` of `[B, C, T]` with one tap and
+    /// `2 * C` outputs, written over `x`, with the tiles of `conv1d`.
+    pub(crate) fn conv1d_1x1_glu_in_place(&self, x: &mut Tensor) {
+        let (channels, time) = (x.dim(1), x.dim(2));
+        let tile = conv1d_tile_rows(channels, time);
+        self.pointwise_glu_in_place(x, tile);
+    }
+
+    fn pointwise_glu_in_place(&self, x: &mut Tensor, tile: usize) {
+        let batch = x.dim(0);
+        let channels = x.dim(1);
+        let spatial: usize = x.shape[2..].iter().product();
+        let out_channels = self.bias.len();
+        assert_eq!(out_channels, 2 * channels, "pointwise GLU channels");
+        assert_eq!(
+            self.transposed.len(),
+            channels * out_channels,
+            "pointwise weight"
+        );
+        let tile = tile.clamp(1, spatial.max(1));
+        let mut patches = vec![0.0f32; tile * channels];
+        let mut tile_output = vec![0.0f32; tile * out_channels];
+        let mut gate = vec![0.0f32; tile];
+        for values in x.data.chunks_mut(channels * spatial).take(batch) {
+            let mut start = 0;
+            while start < spatial {
+                let rows = tile.min(spatial - start);
+                let patches = &mut patches[..rows * channels];
+                for (row, patch) in patches.chunks_mut(channels).enumerate() {
+                    for (channel, value) in patch.iter_mut().enumerate() {
+                        *value = values[channel * spatial + start + row];
+                    }
+                }
+                let tile_output = &mut tile_output[..rows * out_channels];
+                crate::matmul::matmul(
+                    patches,
+                    &self.transposed,
+                    tile_output,
+                    rows,
+                    channels,
+                    out_channels,
+                );
+                store_tile(
+                    tile_output,
+                    &self.bias,
+                    Store::Glu,
+                    values,
+                    spatial,
+                    |row| start + row,
+                    &mut gate,
+                );
+                start += rows;
             }
         }
     }
-    output
 }
+
+/// Output rows in each tile of `conv2d`, so the patch tile stays near 8 MB
+/// of f32.
+fn conv2d_tile_rows(out_width: usize, columns: usize, out_height: usize) -> usize {
+    (2_000_000 / (out_width * columns).max(1))
+        .max(1)
+        .min(out_height)
+}
+
+/// Output positions in each tile of `conv1d`.
+fn conv1d_tile_rows(columns: usize, out_time: usize) -> usize {
+    (2_000_000 / columns.max(1)).max(1).min(out_time)
+}
+
+/// Writes one tile of a convolution's matrix product, `[rows, out_channels]`
+/// position-major, to the channel planes of `output`, each `plane` values
+/// long, at the positions `position(row)`. With `Store::Glu`, `output` has
+/// `out_channels / 2` planes and each value is `a * (1 / (1 + exp(-b)))`, as
+/// `glu` computes it from the plain output.
+fn store_tile(
+    tile: &[f32],
+    bias: &[f32],
+    store: Store,
+    output: &mut [f32],
+    plane: usize,
+    position: impl Fn(usize) -> usize,
+    gate: &mut Vec<f32>,
+) {
+    let out_channels = bias.len();
+    let rows = tile.len() / out_channels;
+    match store {
+        Store::Plain => {
+            for (row, sums) in tile.chunks_exact(out_channels).enumerate() {
+                let at = position(row);
+                for (channel, (&sum, &bias)) in sums.iter().zip(bias).enumerate() {
+                    output[channel * plane + at] = sum + bias;
+                }
+            }
+        }
+        Store::Glu => {
+            let half = out_channels / 2;
+            gate.resize(rows, 0.0);
+            for channel in 0..half {
+                for (value, sums) in gate.iter_mut().zip(tile.chunks_exact(out_channels)) {
+                    *value = -(sums[channel + half] + bias[channel + half]);
+                }
+                exp_in_place(gate);
+                for (row, (sums, &gate)) in
+                    tile.chunks_exact(out_channels).zip(gate.iter()).enumerate()
+                {
+                    let a = sums[channel] + bias[channel];
+                    output[channel * plane + position(row)] = a * (1.0 / (1.0 + gate));
+                }
+            }
+        }
+    }
+}
+
 /// `nn.Conv1d` over `[N, C, T]`, as im2col plus the blocked matmul. The
 /// encoder's time convolutions and every DConv use this.
 pub fn conv1d(
@@ -673,26 +904,59 @@ pub fn conv1d(
     padding: usize,
     dilation: usize,
 ) -> Tensor {
+    assert_eq!(bias.len(), out_channels, "conv1d bias");
+    let columns = x.dim(1) * kernel;
+    let transposed = transpose_weight(weight, columns, out_channels);
+    conv1d_columns(
+        x,
+        &transposed,
+        bias,
+        (kernel, stride, dilation),
+        (padding, padding),
+        Store::Plain,
+    )
+}
+
+/// `conv1d` with the weight already `[in_channels * kernel, out_channels]`.
+/// `taps` is `(kernel, stride, dilation)`. The input reads as zero
+/// `padding.0` positions before its start and `padding.1` positions after
+/// its end.
+fn conv1d_columns(
+    x: &Tensor,
+    weight_transposed: &[f32],
+    bias: &[f32],
+    taps: (usize, usize, usize),
+    padding: (usize, usize),
+    store: Store,
+) -> Tensor {
+    let (kernel, stride, dilation) = taps;
     let batch = x.dim(0);
     let in_channels = x.dim(1);
     let time = x.dim(2);
+    let out_channels = bias.len();
+    let (left, right) = padding;
     let effective = dilation * (kernel - 1) + 1;
-    assert!(time + 2 * padding >= effective, "conv1d input too short");
-    let out_time = (time + 2 * padding - effective) / stride + 1;
+    assert!(time + left + right >= effective, "conv1d input too short");
+    let out_time = (time + left + right - effective) / stride + 1;
     let columns = in_channels * kernel;
-    let mut output = Tensor::zeros(vec![batch, out_channels, out_time]);
-    let mut weight_transposed = vec![0.0f32; columns * out_channels];
-    for out in 0..out_channels {
-        for column in 0..columns {
-            weight_transposed[column * out_channels + out] = weight[out * columns + column];
-        }
-    }
+    assert_eq!(
+        weight_transposed.len(),
+        columns * out_channels,
+        "conv1d weight"
+    );
+    let stored = if store == Store::Glu {
+        out_channels / 2
+    } else {
+        out_channels
+    };
+    let mut output = Tensor::zeros(vec![batch, stored, out_time]);
 
-    let rows_per_tile = (2_000_000 / columns.max(1)).max(1).min(out_time);
+    let rows_per_tile = conv1d_tile_rows(columns, out_time);
     let mut patches = vec![0.0f32; rows_per_tile * columns];
     let mut tile_output = vec![0.0f32; rows_per_tile * out_channels];
+    let mut gate = Vec::new();
 
-    for index in 0..batch {
+    for (index, output) in output.data.chunks_mut(stored * out_time).enumerate() {
         let mut start = 0;
         while start < out_time {
             let end = (start + rows_per_tile).min(out_time);
@@ -704,10 +968,10 @@ pub fn conv1d(
                 for input_channel in 0..in_channels {
                     for tap in 0..kernel {
                         let position = out * stride + tap * dilation;
-                        if position < padding {
+                        if position < left {
                             continue;
                         }
-                        let position = position - padding;
+                        let position = position - left;
                         if position >= time {
                             continue;
                         }
@@ -719,23 +983,27 @@ pub fn conv1d(
             let tile_output = &mut tile_output[..rows * out_channels];
             crate::matmul::matmul(
                 patches,
-                &weight_transposed,
+                weight_transposed,
                 tile_output,
                 rows,
                 columns,
                 out_channels,
             );
-            for row in 0..rows {
-                for channel in 0..out_channels {
-                    output.data[(index * out_channels + channel) * out_time + start + row] =
-                        tile_output[row * out_channels + channel] + bias[channel];
-                }
-            }
+            store_tile(
+                tile_output,
+                bias,
+                store,
+                output,
+                out_time,
+                |row| start + row,
+                &mut gate,
+            );
             start = end;
         }
     }
     output
 }
+
 /// `nn.Conv2d` over `[N, C, H, W]` with zero padding, as im2col plus the
 /// blocked matmul. `kernel`, `stride` and `pad` are `(height, width)`.
 ///
@@ -753,35 +1021,52 @@ pub fn conv2d(
     stride: (usize, usize),
     pad: (usize, usize),
 ) -> Tensor {
+    assert_eq!(bias.len(), out_channels, "conv2d bias");
+    let columns = x.dim(1) * kernel.0 * kernel.1;
+    let transposed = transpose_weight(weight, columns, out_channels);
+    conv2d_columns(x, &transposed, bias, kernel, stride, pad, Store::Plain)
+}
+
+/// `conv2d` with the weight already `[in_channels * kh * kw, out_channels]`.
+fn conv2d_columns(
+    x: &Tensor,
+    weight_transposed: &[f32],
+    bias: &[f32],
+    kernel: (usize, usize),
+    stride: (usize, usize),
+    pad: (usize, usize),
+    store: Store,
+) -> Tensor {
     let batch = x.dim(0);
     let in_channels = x.dim(1);
     let height = x.dim(2);
     let width = x.dim(3);
+    let out_channels = bias.len();
     let (kernel_h, kernel_w) = kernel;
     let (stride_h, stride_w) = stride;
     let (pad_h, pad_w) = pad;
     let out_height = (height + 2 * pad_h - kernel_h) / stride_h + 1;
     let out_width = (width + 2 * pad_w - kernel_w) / stride_w + 1;
     let columns = in_channels * kernel_h * kernel_w;
-    let mut output = Tensor::zeros(vec![batch, out_channels, out_height, out_width]);
-    // Transpose the weight [out, columns] to [columns, out] so the matmul's
-    // inner loop is the vectorisable one. Cost is `out * columns` against
-    // `rows * out * columns` of work.
-    let mut weight_transposed = vec![0.0f32; columns * out_channels];
-    for out in 0..out_channels {
-        for column in 0..columns {
-            weight_transposed[column * out_channels + out] = weight[out * columns + column];
-        }
-    }
+    assert_eq!(
+        weight_transposed.len(),
+        columns * out_channels,
+        "conv2d weight"
+    );
+    let stored = if store == Store::Glu {
+        out_channels / 2
+    } else {
+        out_channels
+    };
+    let mut output = Tensor::zeros(vec![batch, stored, out_height, out_width]);
+    let plane = out_height * out_width;
 
-    // Keep the patch tile near 8 MB of f32.
-    let rows_per_tile = (2_000_000 / (out_width * columns).max(1))
-        .max(1)
-        .min(out_height);
+    let rows_per_tile = conv2d_tile_rows(out_width, columns, out_height);
     let mut patches = vec![0.0f32; rows_per_tile * out_width * columns];
     let mut tile_output = vec![0.0f32; rows_per_tile * out_width * out_channels];
+    let mut gate = Vec::new();
 
-    for index in 0..batch {
+    for (index, output) in output.data.chunks_mut(stored * plane).enumerate() {
         let mut start_row = 0;
         while start_row < out_height {
             let end_row = (start_row + rows_per_tile).min(out_height);
@@ -826,22 +1111,21 @@ pub fn conv2d(
             let tile_output = &mut tile_output[..rows * out_channels];
             crate::matmul::matmul(
                 patches,
-                &weight_transposed,
+                weight_transposed,
                 tile_output,
                 rows,
                 columns,
                 out_channels,
             );
-
-            for row in 0..rows {
-                let out_h = start_row + row / out_width;
-                let out_w = row % out_width;
-                for channel in 0..out_channels {
-                    output.data[((index * out_channels + channel) * out_height + out_h)
-                        * out_width
-                        + out_w] = tile_output[row * out_channels + channel] + bias[channel];
-                }
-            }
+            store_tile(
+                tile_output,
+                bias,
+                store,
+                output,
+                plane,
+                |row| start_row * out_width + row,
+                &mut gate,
+            );
             start_row = end_row;
         }
     }
@@ -1132,7 +1416,7 @@ mod tests {
     fn group_norm_matches_a_hand_computation() {
         // One group, two channels, two positions: normalise all four values.
         let x = Tensor::new(vec![1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-        let out = group_norm(&x, 1, &[1.0, 1.0], &[0.0, 0.0], 0.0);
+        let out = group_norm(x, 1, &[1.0, 1.0], &[0.0, 0.0], 0.0);
         let mean = 2.5;
         let std = (1.25f32).sqrt();
         assert!((out.data[0] - (1.0 - mean) / std).abs() < 1e-6);
@@ -1157,10 +1441,105 @@ mod tests {
         assert_eq!(out.data, vec![1.0, 2.0, 0.0, 3.0, 5.0, 2.0, 0.0, 3.0, 4.0]);
     }
 
+    fn values(count: usize, mut state: u32) -> Vec<f32> {
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn bits(x: &Tensor) -> Vec<u32> {
+        x.data.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// `glu` as the reference computes it, into a new tensor.
+    fn glu_reference(x: &Tensor) -> Tensor {
+        let (batch, channels) = (x.dim(0), x.dim(1));
+        let half = channels / 2;
+        let spatial: usize = x.shape[2..].iter().product();
+        let mut shape = x.shape.clone();
+        shape[1] = half;
+        let mut out = Tensor::zeros(shape);
+        for b in 0..batch {
+            for c in 0..half {
+                for p in 0..spatial {
+                    let a = x.data[(b * channels + c) * spatial + p];
+                    let g = x.data[(b * channels + c + half) * spatial + p];
+                    out.data[(b * half + c) * spatial + p] = a * (1.0 / (1.0 + exp(-g)));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn glu_in_place_gives_the_bits_of_a_new_tensor() {
+        let x = Tensor::new(vec![3, 6, 2, 300], values(3 * 6 * 600, 7));
+        let expected = glu_reference(&x);
+        let got = glu(x);
+        assert_eq!(got.shape, expected.shape);
+        assert_eq!(bits(&got), bits(&expected));
+    }
+
+    /// The fused and in-place forms against `glu` of the plain convolution.
+    /// Each shape spans three tiles of its convolution.
+    #[test]
+    fn fused_glu_convolutions_give_the_bits_of_glu_after_the_convolution() {
+        // A 3x3 conv2d of 4 to 8 channels: 11 output rows of 5,000 a tile.
+        let x = Tensor::new(vec![1, 4, 25, 5000], values(4 * 25 * 5000, 1));
+        let conv = ConvWeights::new(&values(8 * 4 * 9, 2), values(8, 3));
+        let plain = glu_reference(&conv.conv2d(&x, (3, 3), (1, 1), (1, 1)));
+        let fused = conv.conv2d_glu(&x, (3, 3), (1, 1), (1, 1));
+        assert_eq!(fused.shape, plain.shape);
+        assert_eq!(bits(&fused), bits(&plain));
+
+        // A 1x1 conv2d of 8 to 16 channels: 8 rows of 30,000 a tile.
+        let x = Tensor::new(vec![1, 8, 20, 30_000], values(8 * 20 * 30_000, 4));
+        let conv = ConvWeights::new(&values(16 * 8, 5), values(16, 6));
+        let plain = glu_reference(&conv.conv2d(&x, (1, 1), (1, 1), (0, 0)));
+        let mut fused = x.clone();
+        conv.conv2d_1x1_glu_in_place(&mut fused);
+        assert_eq!(bits(&fused), bits(&plain));
+
+        // A three-tap conv1d of 8 to 16 channels: 83,333 positions a tile.
+        let x = Tensor::new(vec![1, 8, 200_000], values(8 * 200_000, 7));
+        let conv = ConvWeights::new(&values(16 * 8 * 3, 8), values(16, 9));
+        let plain = glu_reference(&conv.conv1d(&x, 3, 1, (1, 1), 1));
+        let fused = conv.conv1d_glu(&x, 3, 1, (1, 1), 1);
+        assert_eq!(bits(&fused), bits(&plain));
+
+        // A one-tap conv1d of 8 to 16 channels: 250,000 positions a tile.
+        let x = Tensor::new(vec![1, 8, 600_000], values(8 * 600_000, 10));
+        let conv = ConvWeights::new(&values(16 * 8, 11), values(16, 12));
+        let plain = glu_reference(&conv.conv1d(&x, 1, 1, (0, 0), 1));
+        let mut fused = x.clone();
+        conv.conv1d_1x1_glu_in_place(&mut fused);
+        assert_eq!(bits(&fused), bits(&plain));
+    }
+
+    /// Zero padding past the end gives the bits of a zero-padded input.
+    #[test]
+    fn conv1d_right_padding_equals_a_padded_input() {
+        let (channels, time, extra) = (3, 997, 3);
+        let x = Tensor::new(vec![1, channels, time], values(channels * time, 13));
+        let mut padded = Tensor::zeros(vec![1, channels, time + extra]);
+        for c in 0..channels {
+            padded.data[c * (time + extra)..c * (time + extra) + time]
+                .copy_from_slice(&x.data[c * time..(c + 1) * time]);
+        }
+        let conv = ConvWeights::new(&values(5 * channels * 8, 14), values(5, 15));
+        let expected = conv.conv1d(&padded, 8, 4, (2, 2), 1);
+        let got = conv.conv1d(&x, 8, 4, (2, 2 + extra), 1);
+        assert_eq!(got.shape, expected.shape);
+        assert_eq!(bits(&got), bits(&expected));
+    }
+
     #[test]
     fn glu_splits_the_channel_axis() {
         let x = Tensor::new(vec![1, 4, 1], vec![1.0, 2.0, 0.0, 0.0]);
-        let out = glu(&x);
+        let out = glu(x);
         // sigmoid(0) = 0.5
         assert_eq!(out.shape, vec![1, 2, 1]);
         assert!((out.data[0] - 0.5).abs() < 1e-6);

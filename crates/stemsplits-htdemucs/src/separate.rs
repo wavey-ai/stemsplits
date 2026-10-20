@@ -30,7 +30,7 @@ pub fn separate_segment(
     planar.extend_from_slice(left);
     planar.extend_from_slice(right);
     let waveform = Tensor::new(vec![1, 2, segment], planar);
-    let (frequency, time) = model.forward(&magnitude, &waveform);
+    let (frequency, time) = model.forward(magnitude, waveform);
     let planes = geometry.bins * geometry.frames;
     let scale = (geometry.fft_size as f32).sqrt();
     (0..4)

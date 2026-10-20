@@ -4,6 +4,45 @@ Why this repository exists, what it is made of, and the order it is being
 built in. Newest decisions at the top of each section. Dates are when the
 decision was made.
 
+## 2026-10-20 — Memory of a browser model worker
+
+### Context
+
+Each browser model worker had 681.1 MiB of WASM memory after one segment.
+WASM memory does not shrink, so each worker kept this size for its life.
+iPhone Safari ends a tab at about 1.2 to 1.5 GB, and the model worker of an
+iPhone 13 mini stopped during its first segment. A count of live heap bytes
+in the native build gave 450.2 MiB above the model at the peak of a segment.
+That peak was in the frequency DConv of the last decoder layer.
+
+### Decision: keep each activation once
+
+- Each encoder output is the input of the next encoder and the skip of a
+  decoder. The forward pass keeps one copy of it.
+- GELU, GroupNorm, LayerNorm, GLU, the normalisation and the crops work in
+  place. GLU writes its result over the first half of the channels, and the
+  buffer then shrinks to that half.
+- Each LayerScale residual adds `y * scale` to its input in place.
+- The frequency branch runs the DConv on one frequency row at a time, in
+  place. Each DConv operation treats each batch item alone, so the rows give
+  the bits of the flattened batch.
+- The 1x1 rewrite of an encoder writes its GLU over its input. The rewrite
+  of a decoder writes its GLU without the tensor of twice the channels.
+- Each GEMM call keeps its shape. The native output therefore keeps its bits
+  for each thread count, as the WASM output does.
+
+### Result
+
+- The peak of live heap bytes above the model fell from 450.2 MiB to
+  125.4 MiB. The peak is now in a transformer feed-forward, and the eight
+  skips are 88.5 MiB of it.
+- The WASM memory after five segments fell from 681.1 MiB to 335.2 MiB. The
+  model load now sets this figure.
+- Five segments gave the same output bits as before, in WASM and in the
+  native build with one and two threads. Four of the segments are real
+  music. The measurements are in [`BENCHMARKS.md`](BENCHMARKS.md), "WASM
+  memory".
+
 ## 2026-10-02 — Cache-blocked GEMM on aarch64
 
 ### Context

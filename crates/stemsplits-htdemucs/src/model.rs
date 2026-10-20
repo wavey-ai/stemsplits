@@ -10,35 +10,37 @@ use anyhow::{Context, Result};
 
 use crate::decoder::DecLayer;
 use crate::encoder::{EncLayer, FrequencyEmbedding};
-use crate::ops::conv1d;
+use crate::ops::ConvWeights;
 use crate::tensor::Tensor;
 use crate::transformer::CrossTransformer;
 use stemsplits_model::Weights;
 
+/// A 1x1 convolution over channels.
 struct ChannelConv {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+    conv: ConvWeights,
 }
 
 impl ChannelConv {
     fn load(weights: &Weights, prefix: &str) -> Result<Self> {
+        let weight = weights
+            .tensor(&format!("{prefix}.weight"))
+            .with_context(|| format!("missing {prefix}.weight"))?
+            .into_data();
+        let bias = weights
+            .tensor(&format!("{prefix}.bias"))
+            .with_context(|| format!("missing {prefix}.bias"))?
+            .into_data();
         Ok(Self {
-            weight: weights
-                .tensor(&format!("{prefix}.weight"))
-                .with_context(|| format!("missing {prefix}.weight"))?
-                .data()
-                .to_vec(),
-            bias: weights
-                .tensor(&format!("{prefix}.bias"))
-                .with_context(|| format!("missing {prefix}.bias"))?
-                .data()
-                .to_vec(),
+            conv: ConvWeights::new(&weight, bias),
         })
     }
 
     fn forward(&self, x: &Tensor) -> Tensor {
-        let out_channels = self.bias.len();
-        conv1d(x, &self.weight, &self.bias, out_channels, 1, 1, 0, 1)
+        self.conv.conv1d(x, 1, 1, (0, 0), 1)
+    }
+
+    fn out_channels(&self) -> usize {
+        self.conv.out_channels()
     }
 }
 
@@ -119,7 +121,7 @@ impl HtDemucs {
 
     /// `magnitude` is `[B, 4, Fr, T]` (CaC), `waveform` is `[B, 2, N]`.
     /// Returns `(freq [B, 16, Fr, T], time [B, 8, N])`, both denormalised.
-    pub fn forward(&self, magnitude: &Tensor, waveform: &Tensor) -> (Tensor, Tensor) {
+    pub fn forward(&self, magnitude: Tensor, waveform: Tensor) -> (Tensor, Tensor) {
         // wasm32-unknown-unknown has no clock, so it has no profile.
         let profile =
             cfg!(not(target_arch = "wasm32")) && std::env::var_os("STEMSPLITS_PROFILE").is_some();
@@ -131,51 +133,64 @@ impl HtDemucs {
             }
         };
 
-        let (mut x, mean, std) = normalise(magnitude);
-        let (mut xt, mean_t, std_t) = normalise(waveform);
+        let (x, mean, std) = normalise(magnitude);
+        let (xt, mean_t, std_t) = normalise(waveform);
         lap("normalise");
 
-        let mut saved = Vec::new();
-        let mut saved_t = Vec::new();
-        let mut lengths = Vec::new();
-        let mut lengths_t = Vec::new();
-
+        // Each encoder output is the next encoder's input and a decoder's
+        // skip, so it is kept once, in `saved`.
+        let mut saved: Vec<Tensor> = Vec::with_capacity(self.encoders.len());
+        let mut saved_t: Vec<Tensor> = Vec::with_capacity(self.tencoders.len());
+        let mut lengths = Vec::with_capacity(self.encoders.len());
+        let mut lengths_t = Vec::with_capacity(self.tencoders.len());
+        let (mut x, mut xt) = (Some(x), Some(xt));
         for index in 0..self.encoders.len() {
-            lengths.push(x.dim(2));
-            lengths_t.push(xt.dim(2));
-            xt = self.tencoders[index].forward(&xt);
-            saved_t.push(xt.clone());
-            x = self.encoders[index].forward(&x);
+            let input_t = xt.as_ref().or(saved_t.last()).expect("time input");
+            lengths_t.push(input_t.dim(2));
+            let output_t = self.tencoders[index].forward(input_t);
+            xt = None;
+            saved_t.push(output_t);
+            let input = x.as_ref().or(saved.last()).expect("frequency input");
+            lengths.push(input.dim(2));
+            let mut output = self.encoders[index].forward(input);
+            x = None;
             if index == 0 {
-                x = self.frequency_embedding.apply(&x, 0.2);
+                output = self.frequency_embedding.apply(output, 0.2);
             }
-            saved.push(x.clone());
+            saved.push(output);
         }
         lap("encode");
 
-        x = upsample(&self.channel_upsampler, &x);
-        xt = self.channel_upsampler_t.forward(&xt);
-        let (transformed_x, transformed_t) = self.transformer.forward(&x, &xt);
+        let x = upsample(
+            &self.channel_upsampler,
+            saved.last().expect("encoder output"),
+        );
+        let xt = self
+            .channel_upsampler_t
+            .forward(saved_t.last().expect("time encoder output"));
+        let (transformed_x, transformed_t) = self.transformer.forward(x, xt);
         lap("transformer");
-        let mut x = downsample(&self.channel_downsampler, &transformed_x);
+        let mut x = upsample(&self.channel_downsampler, &transformed_x);
+        drop(transformed_x);
         let mut xt = self.channel_downsampler_t.forward(&transformed_t);
+        drop(transformed_t);
         for index in 0..self.decoders.len() {
             let skip = saved.pop().expect("freq skip");
             let length = lengths.pop().expect("freq length");
-            x = self.decoders[index].forward(&x, &skip, length);
+            x = self.decoders[index].forward(x, skip, length);
             let skip_t = saved_t.pop().expect("time skip");
             let length_t = lengths_t.pop().expect("time length");
-            xt = self.tdecoders[index].forward(&xt, &skip_t, length_t);
+            xt = self.tdecoders[index].forward(xt, skip_t, length_t);
         }
         lap("decode");
 
-        (denormalise(&x, mean, std), denormalise(&xt, mean_t, std_t))
+        (denormalise(x, mean, std), denormalise(xt, mean_t, std_t))
     }
 }
 
 /// Per-sample mean/std over every element, matching `x.mean(dim=(1,2,3))` and
-/// `x.std(...)` (unbiased) in the reference.
-fn normalise(x: &Tensor) -> (Tensor, f32, f32) {
+/// `x.std(...)` (unbiased) in the reference. Normalises in place.
+fn normalise(mut x: Tensor) -> (Tensor, f32, f32) {
     let count = x.numel() as f64;
     let sum: f64 = x.data.iter().map(|v| *v as f64).sum();
     let mean = sum / count;
@@ -187,22 +202,21 @@ fn normalise(x: &Tensor) -> (Tensor, f32, f32) {
         / (count - 1.0);
     let std = variance.sqrt() as f32;
     let mean = mean as f32;
-    let normalised = Tensor {
-        shape: x.shape.clone(),
-        data: x.data.iter().map(|v| (v - mean) / (1e-5 + std)).collect(),
-    };
-    (normalised, mean, std)
+    for value in x.data.iter_mut() {
+        *value = (*value - mean) / (1e-5 + std);
+    }
+    (x, mean, std)
 }
 
-fn denormalise(x: &Tensor, mean: f32, std: f32) -> Tensor {
-    Tensor {
-        shape: x.shape.clone(),
-        data: x.data.iter().map(|v| v * std + mean).collect(),
+fn denormalise(mut x: Tensor, mean: f32, std: f32) -> Tensor {
+    for value in x.data.iter_mut() {
+        *value = *value * std + mean;
     }
+    x
 }
 
 /// `[B, C, Fr, T] -> [B, C, Fr*T]` (frequency-major, which row-major already
-/// is), conv, back.
+/// is), conv, back. The downsampler is the same operation.
 fn upsample(conv: &ChannelConv, x: &Tensor) -> Tensor {
     let batch = x.dim(0);
     let channels = x.dim(1);
@@ -210,9 +224,6 @@ fn upsample(conv: &ChannelConv, x: &Tensor) -> Tensor {
     let time = x.dim(3);
     let flat = Tensor::new(vec![batch, channels, frequency * time], x.data.clone());
     let out = conv.forward(&flat);
-    Tensor::new(vec![batch, conv.bias.len(), frequency, time], out.data)
-}
-
-fn downsample(conv: &ChannelConv, x: &Tensor) -> Tensor {
-    upsample(conv, x)
+    drop(flat);
+    Tensor::new(vec![batch, conv.out_channels(), frequency, time], out.data)
 }

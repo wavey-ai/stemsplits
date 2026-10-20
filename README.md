@@ -162,7 +162,7 @@ the weights to f32. The compute is f32.
   `session.accept_samples` in plan order. The plan and the seam are the same
   as for the cloud service. The segments are f32 samples, not Opus.
 
-Each worker uses approximately 680 MB of WASM memory.
+Each worker uses about 335 MiB of WASM memory. The model load sets this peak.
 
 Make the f16 bundle from the f32 bundle:
 

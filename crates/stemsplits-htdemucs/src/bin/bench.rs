@@ -59,9 +59,11 @@ fn main() {
 
     let audio = geometry.segment as f64 / geometry.sample_rate as f64;
 
-    // First pass, timed on its own so a slow run still reports.
+    // First pass, timed on its own so a slow run still reports. The forward
+    // pass takes its inputs, so each pass gets a copy made before its clock.
+    let (first_magnitude, first_waveform) = (magnitude.clone(), waveform.clone());
     let start = Instant::now();
-    let (freq, time) = model.forward(&magnitude, &waveform);
+    let (freq, time) = model.forward(first_magnitude, first_waveform);
     let first = start.elapsed().as_secs_f64();
     // `STEMSPLITS_DUMP` names a file for the raw f32 outputs, so two builds
     // can be compared bit for bit.
@@ -82,9 +84,12 @@ fn main() {
     if runs == 0 {
         return;
     }
+    let inputs: Vec<_> = (0..runs)
+        .map(|_| (magnitude.clone(), waveform.clone()))
+        .collect();
     let start = Instant::now();
-    for _ in 0..runs {
-        let _ = model.forward(&magnitude, &waveform);
+    for (magnitude, waveform) in inputs {
+        let _ = model.forward(magnitude, waveform);
     }
     let seconds = start.elapsed().as_secs_f64() / runs as f64;
     println!(

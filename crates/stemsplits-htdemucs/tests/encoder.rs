@@ -37,7 +37,7 @@ fn frequency_encoder_stack_matches_the_reference() {
             EncLayer::load(&weights, &format!("encoder.{index}"), true, chout, 8, 2).unwrap();
         x = layer.forward(&x);
         if index == 0 {
-            x = embedding.apply(&x, 0.2);
+            x = embedding.apply(x, 0.2);
             // saved[0], the input to the next layer.
             compare(
                 &x,

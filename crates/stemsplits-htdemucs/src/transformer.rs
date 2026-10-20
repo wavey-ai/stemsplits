@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::ops::{gelu, group_norm_sequence, layer_norm, layer_scale_last, Linear};
+use crate::ops::{add_scaled_last, gelu, group_norm_sequence, layer_norm, Linear};
 use crate::tensor::Tensor;
 use stemsplits_model::Weights;
 
@@ -61,7 +61,7 @@ enum Layer {
 }
 
 impl Layer {
-    fn forward(&self, x: &Tensor, other: Option<&Tensor>, heads: usize) -> Tensor {
+    fn forward(&self, x: Tensor, other: Option<&Tensor>, heads: usize) -> Tensor {
         match self {
             Layer::Classic(layer) => layer.forward(x, heads),
             Layer::Cross(layer) => {
@@ -72,29 +72,58 @@ impl Layer {
 }
 
 impl ClassicLayer {
-    fn forward(&self, x: &Tensor, heads: usize) -> Tensor {
-        let normed = layer_norm(x, &self.norm1.weight, &self.norm1.bias, LAYER_NORM_EPS);
-        let attended = attention(&normed, &normed, &normed, &self.attention, heads);
-        let x = add(x, &layer_scale_last(&attended, &self.gamma1));
+    fn forward(&self, mut x: Tensor, heads: usize) -> Tensor {
+        let normed = layer_norm(
+            x.clone(),
+            &self.norm1.weight,
+            &self.norm1.bias,
+            LAYER_NORM_EPS,
+        );
+        let attended = attention(normed, None, &self.attention, heads);
+        add_scaled_last(&mut x, &attended, &self.gamma1);
+        drop(attended);
 
-        let normed = layer_norm(&x, &self.norm2.weight, &self.norm2.bias, LAYER_NORM_EPS);
-        let forwarded = feed_forward(&normed, &self.feed_forward);
-        let x = add(&x, &layer_scale_last(&forwarded, &self.gamma2));
-        group_norm_sequence(&x, &self.norm_out.weight, &self.norm_out.bias, NORM_OUT_EPS)
+        let normed = layer_norm(
+            x.clone(),
+            &self.norm2.weight,
+            &self.norm2.bias,
+            LAYER_NORM_EPS,
+        );
+        let forwarded = feed_forward(normed, &self.feed_forward);
+        add_scaled_last(&mut x, &forwarded, &self.gamma2);
+        drop(forwarded);
+        group_norm_sequence(x, &self.norm_out.weight, &self.norm_out.bias, NORM_OUT_EPS)
     }
 }
 
 impl CrossLayer {
-    fn forward(&self, q: &Tensor, k: &Tensor, heads: usize) -> Tensor {
-        let query = layer_norm(q, &self.norm1.weight, &self.norm1.bias, LAYER_NORM_EPS);
-        let key = layer_norm(k, &self.norm2.weight, &self.norm2.bias, LAYER_NORM_EPS);
-        let attended = attention(&query, &key, &key, &self.attention, heads);
-        let q = add(q, &layer_scale_last(&attended, &self.gamma1));
+    fn forward(&self, mut q: Tensor, k: &Tensor, heads: usize) -> Tensor {
+        let query = layer_norm(
+            q.clone(),
+            &self.norm1.weight,
+            &self.norm1.bias,
+            LAYER_NORM_EPS,
+        );
+        let key = layer_norm(
+            k.clone(),
+            &self.norm2.weight,
+            &self.norm2.bias,
+            LAYER_NORM_EPS,
+        );
+        let attended = attention(query, Some(key), &self.attention, heads);
+        add_scaled_last(&mut q, &attended, &self.gamma1);
+        drop(attended);
 
-        let normed = layer_norm(&q, &self.norm3.weight, &self.norm3.bias, LAYER_NORM_EPS);
-        let forwarded = feed_forward(&normed, &self.feed_forward);
-        let q = add(&q, &layer_scale_last(&forwarded, &self.gamma2));
-        group_norm_sequence(&q, &self.norm_out.weight, &self.norm_out.bias, NORM_OUT_EPS)
+        let normed = layer_norm(
+            q.clone(),
+            &self.norm3.weight,
+            &self.norm3.bias,
+            LAYER_NORM_EPS,
+        );
+        let forwarded = feed_forward(normed, &self.feed_forward);
+        add_scaled_last(&mut q, &forwarded, &self.gamma2);
+        drop(forwarded);
+        group_norm_sequence(q, &self.norm_out.weight, &self.norm_out.bias, NORM_OUT_EPS)
     }
 }
 
@@ -201,48 +230,55 @@ impl CrossTransformer {
     }
 
     /// `x` is `[B, C, Fr, T1]`, `xt` is `[B, C, T2]`; returns the same shapes.
-    pub fn forward(&self, x: &Tensor, xt: &Tensor) -> (Tensor, Tensor) {
+    pub fn forward(&self, x: Tensor, xt: Tensor) -> (Tensor, Tensor) {
         let batch = x.dim(0);
         let frequency = x.dim(2);
         let time = x.dim(3);
         let time_t = xt.dim(2);
 
-        let pos_2d = sin_embedding_2d(self.dim, frequency, time, self.max_period);
-        let mut x_tokens = arrange_freq(x);
+        let mut x_tokens = arrange_freq(&x);
+        drop(x);
         x_tokens = layer_norm(
-            &x_tokens,
+            x_tokens,
             &self.norm_in.weight,
             &self.norm_in.bias,
             LAYER_NORM_EPS,
         );
+        let pos_2d = sin_embedding_2d(self.dim, frequency, time, self.max_period);
         add_scaled_in_place(&mut x_tokens, &pos_2d, self.weight_pos_embed);
+        drop(pos_2d);
 
-        let pos_1d = sin_embedding_1d(time_t, self.dim, self.max_period);
-        let mut xt_tokens = arrange_time(xt);
+        let mut xt_tokens = arrange_time(&xt);
+        drop(xt);
         xt_tokens = layer_norm(
-            &xt_tokens,
+            xt_tokens,
             &self.norm_in_t.weight,
             &self.norm_in_t.bias,
             LAYER_NORM_EPS,
         );
+        let pos_1d = sin_embedding_1d(time_t, self.dim, self.max_period);
         add_scaled_in_place(&mut xt_tokens, &pos_1d, self.weight_pos_embed);
+        drop(pos_1d);
 
         for (index, layer) in self.layers.iter().enumerate() {
             let layer_t = &self.layers_t[index];
             match layer {
                 Layer::Classic(_) => {
-                    x_tokens = layer.forward(&x_tokens, None, self.heads);
-                    xt_tokens = layer_t.forward(&xt_tokens, None, self.heads);
+                    x_tokens = layer.forward(x_tokens, None, self.heads);
+                    xt_tokens = layer_t.forward(xt_tokens, None, self.heads);
                 }
                 Layer::Cross(_) => {
-                    let previous_x = x_tokens.clone();
-                    x_tokens = layer.forward(&x_tokens, Some(&xt_tokens), self.heads);
-                    xt_tokens = layer_t.forward(&xt_tokens, Some(&previous_x), self.heads);
+                    // Each branch attends to the other branch as it was before
+                    // this layer. The time branch is the smaller copy.
+                    let previous_t = xt_tokens.clone();
+                    xt_tokens = layer_t.forward(xt_tokens, Some(&x_tokens), self.heads);
+                    x_tokens = layer.forward(x_tokens, Some(&previous_t), self.heads);
                 }
             }
         }
 
         let x_out = unarrange_freq(&x_tokens, batch, self.dim, frequency, time);
+        drop(x_tokens);
         let xt_out = unarrange_time(&xt_tokens, batch, self.dim, time_t);
         (x_out, xt_out)
     }
@@ -277,24 +313,22 @@ fn load_layer(weights: &Weights, prefix: &str, classic: bool) -> Result<Layer> {
 }
 
 /// `nn.MultiheadAttention` with `batch_first = True`, `need_weights = False`.
-fn attention(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    weights: &AttentionWeights,
-    heads: usize,
-) -> Tensor {
+/// The keys and values come from `kv`, or from `q` for self-attention.
+fn attention(q: Tensor, kv: Option<Tensor>, weights: &AttentionWeights, heads: usize) -> Tensor {
     let batch = q.dim(0);
     let dim = q.dim(2);
     let queries = q.dim(1);
-    let keys = k.dim(1);
+    let source = kv.as_ref().unwrap_or(&q);
+    let keys = source.dim(1);
     let head_dim = dim / heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
     // Head-major, so each head's queries and keys are contiguous.
-    let mut q_proj = to_heads(&weights.query.forward(q).data, batch, queries, dim, heads);
-    let k_proj = to_heads(&weights.key.forward(k).data, batch, keys, dim, heads);
-    let v_proj = to_heads(&weights.value.forward(v).data, batch, keys, dim, heads);
+    let k_proj = to_heads(&weights.key.forward(source).data, batch, keys, dim, heads);
+    let v_proj = to_heads(&weights.value.forward(source).data, batch, keys, dim, heads);
+    drop(kv);
+    let mut q_proj = to_heads(&weights.query.forward(&q).data, batch, queries, dim, heads);
+    drop(q);
     // The reference scales the queries once: `q / sqrt(head_dim)`.
     for value in q_proj.iter_mut() {
         *value *= scale;
@@ -327,8 +361,10 @@ fn attention(
             head_dim,
         );
     }
+    drop((q_proj, k_proj, v_proj, scores, keys_transposed));
 
     let merged = from_heads(&head_output, batch, heads, queries, head_dim);
+    drop(head_output);
     let attended = Tensor::new(vec![batch, queries, dim], merged);
     weights.output.forward(&attended)
 }
@@ -447,17 +483,11 @@ fn from_heads(x: &[f32], batch: usize, heads: usize, time: usize, head_dim: usiz
     output
 }
 
-fn feed_forward(x: &Tensor, ff: &FeedForward) -> Tensor {
-    let hidden = ff.linear1.forward(x);
-    let hidden = gelu(&hidden);
+fn feed_forward(x: Tensor, ff: &FeedForward) -> Tensor {
+    let hidden = ff.linear1.forward(&x);
+    drop(x);
+    let hidden = gelu(hidden);
     ff.linear2.forward(&hidden)
-}
-
-fn add(a: &Tensor, b: &Tensor) -> Tensor {
-    Tensor {
-        shape: a.shape.clone(),
-        data: a.data.iter().zip(&b.data).map(|(l, r)| l + r).collect(),
-    }
 }
 
 fn add_scaled_in_place(x: &mut Tensor, addend: &Tensor, scale: f32) {
