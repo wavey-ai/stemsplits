@@ -125,7 +125,7 @@ Deployment details and measured results are in [Cloud validation](docs/CLOUD_VAL
 cargo test --workspace --lib
 cargo test --manifest-path deploy/aws/lambda/Cargo.toml
 cargo test --manifest-path deploy/aws/wholetrack/Cargo.toml
-node --test browser/client.test.mjs
+node --test browser/client.test.mjs browser/local.test.mjs
 ```
 
 In `../bitneedle-app`, run `node scripts/stems.browser.mjs` for isolated browser checks.
@@ -162,6 +162,10 @@ f32. The compute is f32.
   `SplitSession` to the workers in plan order. It gives the stems to
   `session.accept_samples` in plan order. The plan and the seam are the same
   as for the cloud service. The segments are f32 samples, not Opus.
+- Each worker takes its own copy of `model.weights` as a transfer, and the
+  last worker takes the buffer itself. A model from `loadModel` therefore
+  serves one split. Each worker detaches its buffer when its model is
+  built.
 
 Each worker uses about 332 MiB of WASM memory. A segment sets this peak.
 

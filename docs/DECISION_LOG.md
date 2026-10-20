@@ -44,6 +44,17 @@ That peak was in the frequency DConv of the last decoder layer.
 - f16 widens to the f32 of the same value, so the weights and the output
   bits stay the same.
 
+### Decision: transfer a weights buffer to each worker
+
+- `splitSegmentsLocal` sent each worker a structured clone of the one
+  `model.weights` buffer. In WebKit, a split with four such workers kept
+  1,088 MB in the WebContent process after the workers ended. Workers that
+  get their own buffers as transfers free their memory when they end.
+- Each worker now takes a copy of the buffer as a transfer, and the last
+  worker takes the buffer itself. A phone, with one worker, makes no copy.
+- Each worker detaches its buffer with `transfer(0)` once its model is
+  built, so the browser frees it at once.
+
 ### Result
 
 - The peak of live heap bytes above the model fell from 450.2 MiB to
@@ -52,6 +63,9 @@ That peak was in the frequency DConv of the last decoder layer.
 - The WASM memory after five segments fell from 681.1 MiB to 335.2 MiB with
   the activation change, and to 332.4 MiB with the load change. After the
   load, it is 169.3 MiB, against 334.1 MiB before.
+- In WebKit, the WebContent process of a split with four workers peaked at
+  1,454 MB, against 3,312 MB, and kept 42 MB after the split, against
+  1,088 MB. With one worker, it peaked at 460 MB, against 961 MB.
 - Five segments gave the same output bits as before, in WASM and in the
   native build with one and two threads. Four of the segments are real
   music. The measurements are in [`BENCHMARKS.md`](BENCHMARKS.md), "WASM

@@ -124,6 +124,20 @@ segments. Instructions retired, cycles and user time come from
 | --- | ---: | ---: | ---: | ---: |
 | each activation kept once | 2 | 0.975 | 0.938 | 0.945 |
 
+WebKit footprint, in Playwright WebKit 2359 on the same Mac.
+`splitSegmentsLocal` runs in a dedicated worker, as the stems worker of
+BITNEEDLE runs it. The figure is the footprint of the WebContent process,
+from `footprint`, sampled every 1.5 s. "After the split" is 10 s after the
+page ends the split worker.
+
+| JS | WASM | workers | segments | peak | after the split |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `b6eb249` | `b6eb249` | 4 | 4 | 3,312 MB | 1,088 MB |
+| transfers | `b6eb249` | 4 | 4 | 2,832 MB | 399 MB |
+| transfers | each tensor widened alone | 4 | 4 | 1,454 MB | 42 MB |
+| `b6eb249` | `b6eb249` | 1 | 2 | 961 MB | 26 MB |
+| transfers | each tensor widened alone | 1 | 2 | 460 MB | 26 MB |
+
 The browser package of BITNEEDLE was built from `cf999d0`. On WASM, `b6eb249`
 gives the output bits of `cf999d0` for the five segments. Its CPU time for
 each segment is 0.916 ± 0.034 of the time of `cf999d0`, over ten pairs in one

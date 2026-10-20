@@ -5,7 +5,7 @@
 // `session.accept_samples` takes them in plan order, as `splitSegments`
 // takes the cloud's responses.
 
-/// Workers for this device. Each worker holds about 700 MB of WASM memory,
+/// Workers for this device. Each worker holds about 332 MiB of WASM memory,
 /// and more than four workers gave no more speed in a test on an 8-core Mac.
 export function poolSize(nav = globalThis.navigator) {
     const touchMac = nav?.maxTouchPoints > 1 && /Macintosh/.test(nav?.userAgent || '');
@@ -45,6 +45,8 @@ export async function loadModel(base, { signal, onProgress = () => {} } = {}) {
 
 /// Separates every segment of `session` with `model` on `workers` workers.
 /// `onSamples` receives what `session.accept_samples` returns, in plan order.
+/// The workers take `model.weights` as transfers, so a model from
+/// `loadModel` serves one split.
 export async function splitSegmentsLocal(session, {
     model, workerUrl, moduleUrl, wasmUrl, workers = poolSize(), signal, onProgress = () => {}, onSamples,
 }) {
@@ -76,7 +78,10 @@ export async function splitSegmentsLocal(session, {
     };
     try {
         const size = Math.max(1, Math.min(count, workers));
-        await Promise.all(Array.from({ length: size }, () => new Promise((resolve, reject) => {
+        const { manifest, digest } = model;
+        let weights = model.weights;
+        model = null;
+        await Promise.all(Array.from({ length: size }, (_, position) => new Promise((resolve, reject) => {
             const worker = new Worker(workerUrl, { type: 'module' });
             pool.push(worker);
             worker.onerror = event => { const error = new Error(event.message || 'The stem model stopped.'); reject(error); fail(error); };
@@ -89,8 +94,14 @@ export async function splitSegmentsLocal(session, {
                     dispatch(worker); wake();
                 }
             };
-            worker.postMessage({ init: { moduleUrl, wasmUrl, manifest: model.manifest, weights: model.weights, digest: model.digest } });
+            // Each worker takes its own buffer as a transfer: WebKit keeps the
+            // memory of workers that were sent structured clones of one
+            // buffer, with their WASM memory, after the workers end. The last
+            // worker takes the model's own buffer, so a phone makes no copy.
+            const buffer = position === size - 1 ? weights : weights.slice(0);
+            worker.postMessage({ init: { moduleUrl, wasmUrl, manifest, weights: buffer, digest } }, [buffer]);
         })));
+        weights = null;
         report();
         for (const worker of pool) dispatch(worker);
         for (let index = 0; index < count; index++) {
