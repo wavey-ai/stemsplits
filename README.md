@@ -165,12 +165,27 @@ other weights widen when they load. The compute is f32.
   `SplitSession` to the workers in plan order. It gives the stems to
   `session.accept_samples` in plan order. The plan and the seam are the same
   as for the cloud service. The segments are f32 samples, not Opus.
+  `onSamples` also receives the segment index and the model's samples of
+  the segment. The `from` option starts the split at a later segment.
 - Each worker takes its own copy of `model.weights` as a transfer, and the
   last worker takes the buffer itself. A model from `loadModel` therefore
   serves one split. Each worker detaches its buffer when its model is
   built.
 
 Each worker uses about 240 MiB of WASM memory. A segment sets this peak.
+
+A split that stops can continue in a new `SplitSession` of the same source.
+Only the two segments before a seam add samples after it. For a split that
+kept the stems of the segments before `done`:
+
+1. Get `from` from `session.replay_from(done)`.
+2. If `from` is more than zero, call `session.resume_at(from)`.
+3. Give `session.accept_samples` the model's samples of the segments from
+   `from` to `done - 1` again. Discard the samples that it returns.
+4. Call `splitSegmentsLocal` with `from: done`.
+
+From `done` on, the session returns the same samples as a split without a
+stop. A test resumes splits of one to four segments at each segment.
 
 Make the f16 bundle from the f32 bundle:
 
