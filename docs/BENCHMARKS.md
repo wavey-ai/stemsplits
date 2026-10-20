@@ -123,6 +123,21 @@ segments. Instructions retired, cycles and user time come from
 | change | runs | instructions | cycles | user time |
 | --- | ---: | ---: | ---: | ---: |
 | each activation kept once | 2 | 0.975 | 0.938 | 0.945 |
+| cache-blocked GEMM in SIMD128 | 2 | 0.876 | 0.739 | 0.735 |
+
+The GEMM alone, in Node, for shapes of the model. Each figure is the
+fastest of three runs of the kernel, in CPU time for one call.
+
+| shape (m × k × n) | layer | four rows by 16 columns | cache-blocked |
+| --- | --- | ---: | ---: |
+| 2688 × 512 × 2048 | transformer linear1 | 598.9 ms | 275.1 ms |
+| 2688 × 2048 × 512 | transformer linear2 | 470.3 ms | 256.2 ms |
+| 2688 × 512 × 512 | attention projection | 86.4 ms | 63.5 ms |
+| 336 × 3456 × 768 | `decoder.0` rewrite, one tile | 387.9 ms | 89.1 ms |
+| 2688 × 384 × 1536 | `decoder.0` transposed convolution | 285.5 ms | 147.4 ms |
+| 4368 × 432 × 96 | `decoder.3` rewrite, one tile | 21.2 ms | 17.2 ms |
+| 64 × 64 × 2688 | attention scores, one tile | 1.30 ms | 1.11 ms |
+| 64 × 2688 × 64 | attention values, one tile | 1.40 ms | 1.16 ms |
 
 WebKit footprint, in Playwright WebKit 2359 on the same Mac.
 `splitSegmentsLocal` runs in a dedicated worker, as the stems worker of

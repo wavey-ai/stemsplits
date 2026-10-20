@@ -1,0 +1,5 @@
+# `cargo test --target wasm32-wasip1` runs the tests in WASM, with SIMD128,
+# through the WASI of Node.
+[target.wasm32-wasip1]
+runner = "tools/wasi-run.mjs"
+rustflags = ["-C", "target-feature=+simd128"]

@@ -4,6 +4,41 @@ Why this repository exists, what it is made of, and the order it is being
 built in. Newest decisions at the top of each section. Dates are when the
 decision was made.
 
+## 2026-10-20 — Speed of the WASM kernels
+
+### Context
+
+The browser package of BITNEEDLE was built from `cf999d0`. Of the aarch64
+changes after it, only the softmax of four rows side by side also applies
+to wasm32. A profile of a WASM segment gave 71% of the time to the GEMM.
+The wasm32 kernel read all of `b` for each group of four rows, at a row
+stride of `n` floats.
+
+### Decision: cache-blocked GEMM in SIMD128
+
+- The wasm32 kernel takes the cache blocks and the packing of the aarch64 C
+  kernel. A panel of `b` is 256 rows by 16 columns, a block of `a` is 64
+  rows, and 512 columns of `b` are packed at a time.
+- The micro-kernel works on four rows by 16 columns. It broadcasts each
+  value of `a` with a lane shuffle of the packed rows. A splat load of each
+  value was slower in V8.
+- Each output adds its products in `k` order from zero, with a separate
+  multiply and add. The scalar loop does the same, so each block size and
+  each edge path gives the same bits. The test
+  `matmul_keeps_the_bits_of_the_wasm32_sums` checks each output for shapes
+  that cross each block and each edge.
+- `cargo test --target wasm32-wasip1` runs the tests in WASM, through the
+  WASI of Node.
+
+### Result
+
+- A segment takes 0.735 of the CPU time of the build before, with 0.876 of
+  the instructions, in Node on an M1. The GEMM alone runs two to four times
+  as fast for the largest shapes of the model.
+- Five segments gave the output bits of `b6eb249` in WASM. The native
+  kernels are the same as before. The measurements are in
+  [`BENCHMARKS.md`](BENCHMARKS.md), "WASM memory".
+
 ## 2026-10-20 — Memory of a browser model worker
 
 ### Context

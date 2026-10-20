@@ -147,10 +147,11 @@ plan and overlap-add seam. Sample output is described in `samples/README.md`.
 ## Separate a track in a browser
 
 `stemsplits-wasm` compiles the forward pass to WASM with SIMD128. On wasm32,
-the GEMM is a Rust kernel. It uses the same blocks and the same accumulation
-order as the C kernel. The browser loads the f16 weight bundle. The model
-copies one tensor at a time from that JavaScript buffer and widens it to
-f32. The compute is f32.
+the GEMM is a Rust kernel with the cache blocks and the packing of the
+aarch64 C kernel. Each output adds its products in `k` order from zero, with
+a separate multiply and add, as the scalar loop does. The browser loads the
+f16 weight bundle. The model copies one tensor at a time from that
+JavaScript buffer and widens it to f32. The compute is f32.
 
 `browser/local.mjs` gives three functions:
 
@@ -207,6 +208,15 @@ The activation and stem tests need the PyTorch export and the reference dump
 
 ```sh
 cargo test --release -p stemsplits-htdemucs -- --ignored --nocapture
+```
+
+The tests of `stemsplits-htdemucs` also run in WASM, with SIMD128, through
+the WASI of Node. `.cargo/config.toml` sets the runner and the target
+feature:
+
+```sh
+rustup target add wasm32-wasip1
+cargo test --release --target wasm32-wasip1 -p stemsplits-htdemucs
 ```
 
 Regenerate the Swift oracle golden on macOS after changing the contract:

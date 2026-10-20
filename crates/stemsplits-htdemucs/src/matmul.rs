@@ -14,11 +14,11 @@ extern "C" {
     fn stemsplits_gemm(a: *const f32, b: *const f32, out: *mut f32, m: usize, k: usize, n: usize);
 }
 
-/// The kernel for wasm32. Like the C kernel, it works on blocks of four rows
-/// by 16 columns, so each load of `b` serves four rows, and it sums each
-/// output in `inner` order.
+/// The kernel for wasm32. It sums each output in `k` order from zero, with
+/// a separate multiply and add for each product, as the scalar loop does.
+/// So the cache blocks, the packing and the edge paths all give the bits of
+/// the scalar loop.
 #[cfg(target_arch = "wasm32")]
-#[allow(clippy::needless_range_loop)]
 unsafe fn stemsplits_gemm(
     a: *const f32,
     b: *const f32,
@@ -28,73 +28,210 @@ unsafe fn stemsplits_gemm(
     n: usize,
 ) {
     #[cfg(target_feature = "simd128")]
-    use core::arch::wasm32::{f32x4_add, f32x4_mul, f32x4_splat, v128, v128_load, v128_store};
-    let scalar = |i: usize, column: usize| {
-        let mut sum = 0.0f32;
-        for inner in 0..k {
-            sum += *a.add(i * k + inner) * *b.add(inner * n + column);
+    simd128::gemm(a, b, out, m, k, n);
+    #[cfg(not(target_feature = "simd128"))]
+    for i in 0..m {
+        for column in 0..n {
+            *out.add(i * n + column) = dot(a.add(i * k), b, k, n, column);
         }
-        *out.add(i * n + column) = sum;
-    };
-    let mut i = 0;
-    while i + 4 <= m {
-        let mut j = 0;
-        #[cfg(target_feature = "simd128")]
-        {
+    }
+}
+
+/// One output of `a_row @ b`: the products in `k` order, from zero.
+#[cfg(target_arch = "wasm32")]
+unsafe fn dot(a_row: *const f32, b: *const f32, k: usize, n: usize, column: usize) -> f32 {
+    let mut sum = 0.0f32;
+    for inner in 0..k {
+        sum += *a_row.add(inner) * *b.add(inner * n + column);
+    }
+    sum
+}
+
+/// The cache blocks of the aarch64 C kernel in SIMD128: a panel of `b` of
+/// `KC` rows by 16 columns, a block of `a` of `MC` rows by `KC`, and `NC`
+/// columns of `b` packed at a time. Between blocks of `k`, each partial sum
+/// goes to `out` and comes back unchanged.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128 {
+    use core::arch::wasm32::*;
+    use std::cell::RefCell;
+
+    const KC: usize = 256;
+    const MC: usize = 64;
+    const NC: usize = 512;
+    const NR: usize = 16;
+
+    thread_local! {
+        /// The packed blocks of `a` and `b`, kept between calls.
+        static PACKS: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    pub(super) unsafe fn gemm(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        if k == 0 {
+            std::slice::from_raw_parts_mut(out, m * n).fill(0.0);
+            return;
+        }
+        let m4 = m - m % 4;
+        let n16 = n - n % NR;
+        if m4 > 0 && n16 > 0 {
+            PACKS.with(|packs| {
+                let (apack, bpack) = &mut *packs.borrow_mut();
+                apack.resize(KC.min(k) * MC.min(m4), 0.0);
+                bpack.resize(KC.min(k) * NC.min(n16), 0.0);
+                blocks(a, b, out, (m4, k, n), n16, apack, bpack);
+            });
+        }
+        edges(a, b, out, (m, k, n), m4, n16);
+    }
+
+    /// The first `m4` rows by the first `n16` columns.
+    unsafe fn blocks(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        (m4, k, n): (usize, usize, usize),
+        n16: usize,
+        apack: &mut [f32],
+        bpack: &mut [f32],
+    ) {
+        for jc in (0..n16).step_by(NC) {
+            let nc = NC.min(n16 - jc);
+            for pc in (0..k).step_by(KC) {
+                let kc = KC.min(k - pc);
+                for q in 0..nc / NR {
+                    let panel = bpack.as_mut_ptr().add(q * kc * NR);
+                    for p in 0..kc {
+                        let row = b.add((pc + p) * n + jc + q * NR);
+                        for v in 0..4 {
+                            v128_store(
+                                panel.add(p * NR + 4 * v) as *mut v128,
+                                v128_load(row.add(4 * v) as *const v128),
+                            );
+                        }
+                    }
+                }
+                for ic in (0..m4).step_by(MC) {
+                    let mc = MC.min(m4 - ic);
+                    for r in (0..mc).step_by(4) {
+                        let block = apack.as_mut_ptr().add(r * kc);
+                        for p in 0..kc {
+                            for lane in 0..4 {
+                                *block.add(4 * p + lane) = *a.add((ic + r + lane) * k + pc + p);
+                            }
+                        }
+                    }
+                    for q in 0..nc / NR {
+                        for r in (0..mc).step_by(4) {
+                            kernel_4x16(
+                                kc,
+                                apack.as_ptr().add(r * kc),
+                                bpack.as_ptr().add(q * kc * NR),
+                                out.add((ic + r) * n + jc + q * NR),
+                                n,
+                                pc == 0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Four rows by 16 columns over `kc` steps. `ap` holds the four rows
+    /// interleaved, `bp` 16 columns for each step. With `first`, the sums
+    /// start at zero; otherwise they continue from `c`.
+    #[inline(always)]
+    unsafe fn kernel_4x16(
+        kc: usize,
+        ap: *const f32,
+        bp: *const f32,
+        c: *mut f32,
+        ldc: usize,
+        first: bool,
+    ) {
+        let mut acc = [[f32x4_splat(0.0); 4]; 4];
+        if !first {
+            for (r, row) in acc.iter_mut().enumerate() {
+                for (v, sum) in row.iter_mut().enumerate() {
+                    *sum = v128_load(c.add(r * ldc + 4 * v) as *const v128);
+                }
+            }
+        }
+        for p in 0..kc {
+            let lanes = v128_load(ap.add(4 * p) as *const v128);
+            let x = [
+                v128_load(bp.add(NR * p) as *const v128),
+                v128_load(bp.add(NR * p + 4) as *const v128),
+                v128_load(bp.add(NR * p + 8) as *const v128),
+                v128_load(bp.add(NR * p + 12) as *const v128),
+            ];
+            let rows = [
+                i32x4_shuffle::<0, 0, 0, 0>(lanes, lanes),
+                i32x4_shuffle::<1, 1, 1, 1>(lanes, lanes),
+                i32x4_shuffle::<2, 2, 2, 2>(lanes, lanes),
+                i32x4_shuffle::<3, 3, 3, 3>(lanes, lanes),
+            ];
+            for (sums, &v) in acc.iter_mut().zip(&rows) {
+                for (sum, &x) in sums.iter_mut().zip(&x) {
+                    *sum = f32x4_add(*sum, f32x4_mul(v, x));
+                }
+            }
+        }
+        for (r, row) in acc.iter().enumerate() {
+            for (v, &sum) in row.iter().enumerate() {
+                v128_store(c.add(r * ldc + 4 * v) as *mut v128, sum);
+            }
+        }
+    }
+
+    /// The columns from `n16` and the rows from `m4`: four columns at a time
+    /// where four fit, and one at a time after that.
+    unsafe fn edges(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        (m, k, n): (usize, usize, usize),
+        m4: usize,
+        n16: usize,
+    ) {
+        for i in (0..m4).step_by(4) {
             let rows = [
                 a.add(i * k),
                 a.add((i + 1) * k),
                 a.add((i + 2) * k),
                 a.add((i + 3) * k),
             ];
-            while j + 16 <= n {
-                let mut c = [[f32x4_splat(0.0); 4]; 4];
-                for inner in 0..k {
-                    let row = b.add(inner * n + j);
-                    let x = [
-                        v128_load(row as *const v128),
-                        v128_load(row.add(4) as *const v128),
-                        v128_load(row.add(8) as *const v128),
-                        v128_load(row.add(12) as *const v128),
-                    ];
-                    for r in 0..4 {
-                        let v = f32x4_splat(*rows[r].add(inner));
-                        for lane in 0..4 {
-                            c[r][lane] = f32x4_add(c[r][lane], f32x4_mul(v, x[lane]));
-                        }
-                    }
-                }
-                for r in 0..4 {
-                    for lane in 0..4 {
-                        v128_store(out.add((i + r) * n + j + lane * 4) as *mut v128, c[r][lane]);
-                    }
-                }
-                j += 16;
-            }
+            let mut j = n16;
             while j + 4 <= n {
                 let mut c = [f32x4_splat(0.0); 4];
                 for inner in 0..k {
                     let x = v128_load(b.add(inner * n + j) as *const v128);
-                    for r in 0..4 {
-                        c[r] = f32x4_add(c[r], f32x4_mul(f32x4_splat(*rows[r].add(inner)), x));
+                    for (sum, row) in c.iter_mut().zip(&rows) {
+                        *sum = f32x4_add(*sum, f32x4_mul(f32x4_splat(*row.add(inner)), x));
                     }
                 }
-                for r in 0..4 {
-                    v128_store(out.add((i + r) * n + j) as *mut v128, c[r]);
+                for (r, &sum) in c.iter().enumerate() {
+                    v128_store(out.add((i + r) * n + j) as *mut v128, sum);
                 }
                 j += 4;
             }
-        }
-        for r in i..i + 4 {
-            for column in j..n {
-                scalar(r, column);
+            for (r, row) in rows.iter().enumerate() {
+                for column in j..n {
+                    *out.add((i + r) * n + column) = super::dot(*row, b, k, n, column);
+                }
             }
         }
-        i += 4;
-    }
-    for r in i..m {
-        for column in 0..n {
-            scalar(r, column);
+        for i in m4..m {
+            for column in 0..n {
+                *out.add(i * n + column) = super::dot(a.add(i * k), b, k, n, column);
+            }
         }
     }
 }
@@ -247,6 +384,47 @@ mod tests {
                     expected.to_bits(),
                     "at {row},{column}"
                 );
+            }
+        }
+    }
+
+    /// On wasm32 each output is the sum of its products in `k` order from
+    /// zero, with a separate multiply and add. The shapes cross each cache
+    /// block and each edge path of the kernel.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn matmul_keeps_the_bits_of_the_wasm32_sums() {
+        let shapes = [
+            (70, 600, 531),
+            (37, 130, 19),
+            (64, 513, 1040),
+            (129, 1025, 33),
+            (68, 256, 512),
+            (5, 1, 17),
+            (3, 7, 5),
+            (8, 0, 16),
+        ];
+        for (m, k, n) in shapes {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 2654435761) % 1999) as f32 / 999.0 - 1.0)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 40503) % 997) as f32 / 497.0 - 1.0)
+                .collect();
+            let mut got = vec![f32::NAN; m * n];
+            matmul(&a, &b, &mut got, m, k, n);
+            for row in 0..m {
+                for column in 0..n {
+                    let mut expected = 0.0f32;
+                    for inner in 0..k {
+                        expected += a[row * k + inner] * b[inner * n + column];
+                    }
+                    assert_eq!(
+                        got[row * n + column].to_bits(),
+                        expected.to_bits(),
+                        "{m}x{k}x{n} at {row},{column}"
+                    );
+                }
             }
         }
     }
