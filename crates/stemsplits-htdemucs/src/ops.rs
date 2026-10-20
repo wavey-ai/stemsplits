@@ -980,7 +980,7 @@ impl ConvWeights {
         )
     }
 
-    /// `glu(conv1d(x))` without the full convolution output.
+    /// `glu(conv1d(x))`, with each tile of the convolution stored as its GLU.
     pub(crate) fn conv1d_glu(
         &self,
         x: &Tensor,
@@ -1018,7 +1018,7 @@ impl ConvWeights {
         )
     }
 
-    /// `glu(conv2d(x))` without the full convolution output.
+    /// `glu(conv2d(x))`, with each tile of the convolution stored as its GLU.
     pub(crate) fn conv2d_glu(
         &self,
         x: &Tensor,

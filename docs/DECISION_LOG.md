@@ -53,6 +53,8 @@ stride of `n` floats.
 - With GELU, a segment takes 0.969 of the user time of the build before,
   with 0.950 of the instructions. The GELU pass alone is 1.39 to 1.57
   times as fast on normal inputs with a standard deviation of 1 and of 2.
+- With all the changes of this date, a segment takes 0.711 of the user
+  time of `b6eb249` in Node, and a split in WebKit takes 0.78 of its time.
 - Five segments gave the output bits of `b6eb249` in WASM. The native
   kernels are the same as before. The measurements are in
   [`BENCHMARKS.md`](BENCHMARKS.md), "WASM memory".
@@ -80,7 +82,7 @@ That peak was in the frequency DConv of the last decoder layer.
   place. Each DConv operation treats each batch item alone, so the rows give
   the bits of the flattened batch.
 - The 1x1 rewrite of an encoder writes its GLU over its input. The rewrite
-  of a decoder writes its GLU without the tensor of twice the channels.
+  of a decoder stores each tile of its product as its GLU.
 - Each GEMM call keeps its shape. The native output therefore keeps its bits
   for each thread count, as the WASM output does.
 
@@ -133,12 +135,13 @@ That peak was in the frequency DConv of the last decoder layer.
   240.4 MiB with the f16 weight matrices. After the load, it is 90.4 MiB,
   against 334.1 MiB before.
 - In WebKit, the WebContent process of a split with four workers peaked at
-  1,454 MB, against 3,312 MB, and kept 42 MB after the split, against
-  1,088 MB. With one worker, it peaked at 460 MB, against 961 MB.
-- Five segments gave the same output bits as before, in WASM and in the
-  native build with one and two threads. Four of the segments are real
-  music. The measurements are in [`BENCHMARKS.md`](BENCHMARKS.md), "WASM
-  memory".
+  1,048 MB, against 3,312 MB, and kept 43 MB after the split, against
+  1,088 MB. With one worker, it peaked at 378 MB, against 961 MB. These
+  figures include the speed changes of this date.
+- Five segments gave the same output bits as before in WASM, and four of
+  them are real music. The native build kept its output bits with one and
+  two threads. The measurements are in [`BENCHMARKS.md`](BENCHMARKS.md),
+  "WASM memory".
 
 ## 2026-10-02 — Cache-blocked GEMM on aarch64
 

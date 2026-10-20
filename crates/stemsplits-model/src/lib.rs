@@ -209,7 +209,7 @@ impl Weights {
         })
     }
 
-    /// A tensor's stored f16 values as bits, without widening, when the blob
+    /// A tensor's f16 values as the blob stores them, as bits, when the blob
     /// is f16.
     pub fn tensor_f16(&self, name: &str) -> Option<Vec<u16>> {
         if element_size(&self.bundle) != 2 {
@@ -289,7 +289,8 @@ impl Tensor<'_> {
         &self.data
     }
 
-    /// The weights as an owned vector, without a copy when they are owned.
+    /// The weights as an owned vector. Widened weights move out, and borrowed
+    /// weights are copied.
     pub fn into_data(self) -> Vec<f32> {
         self.data.into_owned()
     }

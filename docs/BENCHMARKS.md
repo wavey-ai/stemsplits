@@ -109,17 +109,23 @@ the model during one segment, from a counting allocator, with one thread.
 | each tensor widened alone | 169.3 MiB | 332.4 MiB | 125.4 MiB |
 | f16 weight matrices in WASM | 90.4 MiB | 240.4 MiB | 125.4 MiB |
 
-- Each change gave the output bits of `b6eb249` for the five segments, in
-  WASM and in the native build with one and two threads.
+- Each change gave the output bits of `b6eb249` for the five segments in
+  WASM. The native build kept its output bits with one and two threads: for
+  the five segments with the activation change, and for one or two of them
+  with each other change that reaches the native build.
 - After the load, the native build has 244.5 MiB of live heap at its peak,
-  against 324.6 MiB before. A counting allocator in WASM gave 288.2 MiB
-  live at the peak of a segment, in 332.4 MiB of memory.
+  against 324.6 MiB before.
+- A counting allocator in WASM gave 288.2 MiB live at the peak of a segment
+  in 332.4 MiB of memory after the load change, and 213.4 MiB live in
+  240.4 MiB of memory with the f16 weight matrices.
 - The WASM output is −119.6 to −122.2 dB from the native output for the five
   segments. The largest sample difference is 3.0e-6.
 
-Speed, with A and B in turn and one Node process for each run of five
-segments. Instructions retired, cycles and user time come from
-`/usr/bin/time -l`. A ratio below 1 is a gain for the change.
+Speed, with A and B in turn and one Node process for each run of three or
+five segments. Instructions retired, cycles and user time come from
+`/usr/bin/time -l`. Each ratio is the change over the build before it, and a
+ratio below 1 is a gain. The load change keeps the code of a segment, so it
+has no row.
 
 | change | runs | instructions | cycles | user time |
 | --- | ---: | ---: | ---: | ---: |
@@ -127,6 +133,15 @@ segments. Instructions retired, cycles and user time come from
 | cache-blocked GEMM in SIMD128 | 2 | 0.876 | 0.739 | 0.735 |
 | f16 weight matrices in WASM | 2 | 1.002 | 0.981 | 0.973 |
 | GELU in SIMD128 | 2 | 0.950 | 0.966 | 0.969 |
+| all changes, against `b6eb249` | 2 | 0.811 | 0.711 | 0.711 |
+
+With all changes, a segment took 21.3 s of CPU time, against 29.8 s for
+`b6eb249`: the median of ten segments for each build at this load.
+
+In WebKit, with one worker and three segments, the split with all changes
+took 50.3 s, against 64.4 s with the JS and WASM of `b6eb249`. Each figure
+is the mean of three runs, in turn, and includes the model load. The
+footprint peaked at 389 to 406 MB, against 986 to 996 MB.
 
 The GEMM alone, in Node, for shapes of the model. Each figure is the
 fastest of three runs of the kernel, in CPU time for one call.
@@ -153,8 +168,22 @@ page ends the split worker.
 | `b6eb249` | `b6eb249` | 4 | 4 | 3,312 MB | 1,088 MB |
 | transfers | `b6eb249` | 4 | 4 | 2,832 MB | 399 MB |
 | transfers | each tensor widened alone | 4 | 4 | 1,454 MB | 42 MB |
+| transfers | GELU in SIMD128 | 4 | 4 | 1,048 MB | 43 MB |
 | `b6eb249` | `b6eb249` | 1 | 2 | 961 MB | 26 MB |
 | transfers | each tensor widened alone | 1 | 2 | 460 MB | 26 MB |
+| transfers | GELU in SIMD128 | 1 | 2 | 378 MB | 26 MB |
+
+The same footprint on a build of the BITNEEDLE site, with its stems worker
+and a 60 s WAV, in Playwright WebKit. The pool size of one worker is the
+size on a phone. The f16 build has the f16 weight matrices and the earlier
+changes.
+
+| JS | WASM | workers | before the split | peak | after the split |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `cf999d0` | `cf999d0` | 1 | 334 MB | 1,364 MB | 198 MB |
+| transfers | the f16 build | 1 | 256 MB | 751 MB | 194 MB |
+| transfers | `b6eb249` | 4 | 254 MB | 3,221 MB | 876 MB |
+| transfers | the f16 build | 4 | 261 MB | 1,331 MB | 205 MB |
 
 The browser package of BITNEEDLE was built from `cf999d0`. On WASM, `b6eb249`
 gives the output bits of `cf999d0` for the five segments. Its CPU time for
