@@ -204,6 +204,29 @@ impl SplitSession {
         self.next += 1;
         Ok(output)
     }
+
+    /// The first segment that a resumed split gives again: for a split
+    /// that kept the output of the segments before `done`, the segment two
+    /// before it. Only the two segments before a seam reach past it.
+    pub fn replay_from(&self, done: usize) -> usize {
+        done.saturating_sub(2)
+    }
+
+    /// Moves a new session to segment `index` of its plan, as after the
+    /// segments before it, for a split that resumes. Give `accept_samples`
+    /// the segments from `index` to `done - 1` again and discard what it
+    /// returns. From `done` on, `accept_samples` returns the same samples
+    /// as in a split without a stop.
+    pub fn resume_at(&mut self, index: usize) -> Result<(), String> {
+        if self.next != 0 || index >= self.count() {
+            return Err("A resumed split starts in a new session".into());
+        }
+        let offset = self.offsets[index];
+        self.accumulators = std::array::from_fn(|_| OverlapAdd::starting_at(offset));
+        self.next = index;
+        self.flushed = offset;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +348,60 @@ mod tests {
             assert_eq!(expected.finish(), actual);
         }
         assert!(session.accept_samples(0, &[0.0; 8]).is_err());
+    }
+
+    #[test]
+    fn a_resumed_split_is_bit_exact_with_one_split() {
+        let segment = ChunkPlan::CONTRACT.segment_frames();
+        let stride = ChunkPlan::CONTRACT.stride();
+        // Plans of one to four segments, with last segments that start one
+        // frame, half a stride and a full stride after the segment before.
+        let mut totals = vec![segment / 2, segment, segment + 1];
+        for strides in 1..4 {
+            totals.extend(
+                [1, stride / 2, stride].map(|extra| segment + stride * (strides - 1) + extra),
+            );
+        }
+        for total in totals {
+            let input: Vec<i16> = (0..total * 2)
+                .map(|i| ((i * 37) % 2001) as i16 - 1000)
+                .collect();
+            let fresh = || SplitSession::new(&input, 2, RATE).unwrap();
+            let count = fresh().count();
+            let samples: Vec<Vec<f32>> = (0..count)
+                .map(|index| {
+                    (0..fresh().response_samples())
+                        .map(|i| ((i * 17 + index * 3) % 1009) as f32 / 1009.0 - 0.5)
+                        .collect()
+                })
+                .collect();
+            let mut session = fresh();
+            let whole: Vec<Vec<f32>> = (0..count)
+                .map(|index| session.accept_samples(index, &samples[index]).unwrap())
+                .collect();
+            for done in 1..count {
+                let mut session = fresh();
+                let from = session.replay_from(done);
+                session.resume_at(from).unwrap();
+                for index in from..done {
+                    session.accept_samples(index, &samples[index]).unwrap();
+                }
+                for index in done..count {
+                    assert_eq!(
+                        session.accept_samples(index, &samples[index]).unwrap(),
+                        whole[index],
+                        "total={total} done={done} index={index}"
+                    );
+                }
+            }
+        }
+        let mut session = SplitSession::new(&[0; 2_000_000], 2, RATE).unwrap();
+        session
+            .accept_samples(0, &vec![0.0; session.response_samples()])
+            .unwrap();
+        assert!(session.resume_at(1).is_err());
+        let mut session = SplitSession::new(&[0; 2_000_000], 2, RATE).unwrap();
+        assert!(session.resume_at(session.count()).is_err());
     }
 
     #[test]

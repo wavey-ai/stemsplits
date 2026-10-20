@@ -43,16 +43,19 @@ export async function loadModel(base, { signal, onProgress = () => {} } = {}) {
     return { manifest, weights: bytes.buffer, digest };
 }
 
-/// Separates every segment of `session` with `model` on `workers` workers.
-/// `onSamples` receives what `session.accept_samples` returns, in plan order.
+/// Separates the segments of `session` from segment `from` to the end with
+/// `model` on `workers` workers. `onSamples` receives what
+/// `session.accept_samples` returns, the segment index and the model's
+/// samples of the segment, in plan order. A split that resumes gives the
+/// segments before `from` to the session first (`SplitSession.resume_at`).
 /// The workers take `model.weights` as transfers, so a model from
 /// `loadModel` serves one split.
 export async function splitSegmentsLocal(session, {
-    model, workerUrl, moduleUrl, wasmUrl, workers = poolSize(), signal, onProgress = () => {}, onSamples,
+    model, workerUrl, moduleUrl, wasmUrl, workers = poolSize(), signal, onProgress = () => {}, onSamples, from = 0,
 }) {
     signal?.throwIfAborted();
     const count = session.count();
-    const stage = Array(count).fill('queued');
+    const stage = Array.from({ length: count }, (_, index) => index < from ? 'assembled' : 'queued');
     const report = () => {
         let fraction = 0, received = 0, assembled = 0, processing = 0;
         for (const item of stage) {
@@ -68,7 +71,7 @@ export async function splitSegmentsLocal(session, {
     const fail = error => { failure ??= error; wake(); };
     const abort = () => fail(signal.reason ?? new DOMException('Stem splitting cancelled', 'AbortError'));
     signal?.addEventListener('abort', abort, { once: true });
-    let next = 0;
+    let next = from;
     const dispatch = worker => {
         if (failure || next >= count) return;
         const index = next++;
@@ -77,7 +80,7 @@ export async function splitSegmentsLocal(session, {
         worker.postMessage({ index, samples }, [samples.buffer]);
     };
     try {
-        const size = Math.max(1, Math.min(count, workers));
+        const size = Math.max(1, Math.min(count - from, workers));
         const { manifest, digest } = model;
         let weights = model.weights;
         model = null;
@@ -104,7 +107,7 @@ export async function splitSegmentsLocal(session, {
         weights = null;
         report();
         for (const worker of pool) dispatch(worker);
-        for (let index = 0; index < count; index++) {
+        for (let index = from; index < count; index++) {
             while (!results.has(index)) {
                 if (failure) throw failure;
                 await new Promise(resolve => { wake = resolve; });
@@ -112,7 +115,7 @@ export async function splitSegmentsLocal(session, {
             if (failure) throw failure;
             const samples = results.get(index);
             results.delete(index);
-            await onSamples(session.accept_samples(index, samples), index);
+            await onSamples(session.accept_samples(index, samples), index, samples);
             stage[index] = 'assembled'; report();
         }
     } finally {

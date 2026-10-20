@@ -131,6 +131,14 @@ impl OverlapAdd {
         Self::default()
     }
 
+    /// An empty accumulator whose samples before `frame` are already final.
+    pub fn starting_at(frame: usize) -> Self {
+        Self {
+            base: frame,
+            ..Self::default()
+        }
+    }
+
     fn grow(&mut self, to: usize) {
         if self.values.len() < to {
             self.values.resize(to, 0.0);

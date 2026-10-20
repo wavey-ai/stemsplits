@@ -41,3 +41,22 @@ test('Each worker takes its own weights buffer as a transfer', async () => {
     assert.equal(weights.byteLength, 0);
     assert.deepEqual(received, [0, 1, 2, 3, 4]);
 });
+
+test('A split from a later segment separates only the segments from there', async () => {
+    globalThis.Worker = FakeWorker;
+    FakeWorker.posts = [];
+    const session = {
+        count: () => 5,
+        segment: index => new Float32Array([index, index]),
+        accept_samples: (index, samples) => samples.map(sample => sample * 10),
+    };
+    const received = [];
+    await splitSegmentsLocal(session, {
+        model: { manifest: '{}', weights: new ArrayBuffer(4), digest: 'digest' },
+        workerUrl: 'model.worker.mjs', moduleUrl: 'module.js', wasmUrl: 'module.wasm',
+        workers: 2, from: 3,
+        onSamples: (output, index, samples) => received.push([index, output[0], samples[0]]),
+    });
+    assert.deepEqual(FakeWorker.posts.filter(post => !post.data.init).map(post => post.data.index), [3, 4]);
+    assert.deepEqual(received, [[3, 30, 3], [4, 40, 4]]);
+});
