@@ -151,7 +151,9 @@ the GEMM is a Rust kernel with the cache blocks and the packing of the
 aarch64 C kernel. Each output adds its products in `k` order from zero, with
 a separate multiply and add, as the scalar loop does. The browser loads the
 f16 weight bundle. The model copies one tensor at a time from that
-JavaScript buffer and widens it to f32. The compute is f32.
+JavaScript buffer. On wasm32, the weight matrices of the GEMM stay f16 in
+WASM memory, and the kernel widens each value to f32 as it packs it. The
+other weights widen when they load. The compute is f32.
 
 `browser/local.mjs` gives three functions:
 
@@ -168,7 +170,7 @@ JavaScript buffer and widens it to f32. The compute is f32.
   serves one split. Each worker detaches its buffer when its model is
   built.
 
-Each worker uses about 332 MiB of WASM memory. A segment sets this peak.
+Each worker uses about 240 MiB of WASM memory. A segment sets this peak.
 
 Make the f16 bundle from the f32 bundle:
 

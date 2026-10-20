@@ -8,14 +8,17 @@
 use anyhow::{Context, Result};
 
 use crate::dconv::DConv;
-use crate::ops::{add_in_place, conv_transpose1d, conv_transpose2d, gelu, ConvWeights};
+use crate::matmul::Matrix;
+use crate::ops::{
+    add_in_place, conv_transpose1d_by, conv_transpose2d_by, gelu, load_matrix, ConvWeights,
+};
 use crate::tensor::Tensor;
 use stemsplits_model::Weights;
 
 pub struct DecLayer {
     freq: bool,
     last: bool,
-    conv_tr_weight: Vec<f32>,
+    conv_tr_weight: Matrix,
     conv_tr_bias: Vec<f32>,
     dconv: DConv,
     rewrite: ConvWeights,
@@ -42,13 +45,11 @@ impl DecLayer {
         Ok(Self {
             freq,
             last,
-            conv_tr_weight: load(weights, &format!("{prefix}.conv_tr.weight"))?,
+            conv_tr_weight: load_matrix(weights, &format!("{prefix}.conv_tr.weight"))
+                .with_context(|| format!("missing weight {prefix}.conv_tr.weight"))?,
             conv_tr_bias: load(weights, &format!("{prefix}.conv_tr.bias"))?,
             dconv: DConv::load(weights, &format!("{prefix}.dconv"), chin, compress, depth)?,
-            rewrite: ConvWeights::new(
-                &load(weights, &format!("{prefix}.rewrite.weight"))?,
-                load(weights, &format!("{prefix}.rewrite.bias"))?,
-            ),
+            rewrite: ConvWeights::load(weights, &format!("{prefix}.rewrite"))?,
             pad: 2,
         })
     }
@@ -77,9 +78,9 @@ impl DecLayer {
 
         let out_channels = self.conv_tr_bias.len();
         let z = if self.freq {
-            let z = conv_transpose2d(
+            let z = conv_transpose2d_by(
                 &y,
-                &self.conv_tr_weight,
+                self.conv_tr_weight.as_ref(),
                 &self.conv_tr_bias,
                 out_channels,
                 (8, 1),
@@ -88,9 +89,9 @@ impl DecLayer {
             drop(y);
             crop_frequency(z, self.pad)
         } else {
-            let z = conv_transpose1d(
+            let z = conv_transpose1d_by(
                 &y,
-                &self.conv_tr_weight,
+                self.conv_tr_weight.as_ref(),
                 &self.conv_tr_bias,
                 out_channels,
                 8,

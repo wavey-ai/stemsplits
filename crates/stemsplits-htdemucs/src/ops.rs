@@ -7,7 +7,9 @@
 // carry their geometry as arguments rather than a config struct.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+use crate::matmul::{matmul_by, Matrix, MatrixRef};
 use crate::tensor::Tensor;
+use stemsplits_model::Weights;
 
 const FRAC_1_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -564,7 +566,7 @@ pub fn linear(x: &Tensor, weight: &[f32], bias: &[f32]) -> Tensor {
     assert_eq!(weight.len() % features, 0, "linear weight shape");
     assert_eq!(bias.len(), out_features);
     let transposed = transpose_weight(weight, features, out_features);
-    linear_transposed(x, &transposed, bias)
+    linear_transposed(x, MatrixRef::F32(&transposed), bias)
 }
 
 fn transpose_weight(weight: &[f32], features: usize, out_features: usize) -> Vec<f32> {
@@ -578,20 +580,34 @@ fn transpose_weight(weight: &[f32], features: usize, out_features: usize) -> Vec
     transposed
 }
 
+/// A weight for the matrix kernel's `b`: on wasm32 the stored f16 bits when
+/// the blob is f16, so the WASM memory keeps half the bytes; otherwise the
+/// f32 values.
+pub(crate) fn load_matrix(weights: &Weights, name: &str) -> Option<Matrix> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(bits) = weights.tensor_f16(name) {
+        return Some(Matrix::F16(bits));
+    }
+    weights
+        .tensor(name)
+        .map(|tensor| Matrix::F32(tensor.into_data()))
+}
+
 /// Stores fixed weights in the matrix kernel's input layout.
 pub(crate) struct Linear {
-    transposed: Vec<f32>,
+    transposed: Matrix,
     bias: Vec<f32>,
     features: usize,
 }
 
 impl Linear {
-    pub(crate) fn new(weight: &[f32], bias: Vec<f32>) -> Self {
+    /// `weight` is `[out, features]`, in either format of `Matrix`.
+    pub(crate) fn new(weight: MatrixRef<'_>, bias: Vec<f32>) -> Self {
         assert!(!bias.is_empty(), "linear output features");
         assert_eq!(weight.len() % bias.len(), 0, "linear weight shape");
         let features = weight.len() / bias.len();
         Self {
-            transposed: transpose_weight(weight, features, bias.len()),
+            transposed: weight.transposed(bias.len(), features),
             bias,
             features,
         }
@@ -599,18 +615,18 @@ impl Linear {
 
     pub(crate) fn forward(&self, x: &Tensor) -> Tensor {
         assert_eq!(*x.shape.last().unwrap(), self.features);
-        linear_transposed(x, &self.transposed, &self.bias)
+        linear_transposed(x, self.transposed.as_ref(), &self.bias)
     }
 }
 
-fn linear_transposed(x: &Tensor, transposed: &[f32], bias: &[f32]) -> Tensor {
+fn linear_transposed(x: &Tensor, transposed: MatrixRef<'_>, bias: &[f32]) -> Tensor {
     let features = *x.shape.last().unwrap();
     let out_features = bias.len();
     let rows = x.numel() / features;
     let mut shape = x.shape.clone();
     *shape.last_mut().unwrap() = out_features;
     let mut data = vec![0.0f32; rows * out_features];
-    crate::matmul::matmul(&x.data, transposed, &mut data, rows, features, out_features);
+    matmul_by(&x.data, transposed, &mut data, rows, features, out_features);
     for row in 0..rows {
         let base = row * out_features;
         for out in 0..out_features {
@@ -662,7 +678,7 @@ pub fn add_in_place(x: &mut Tensor, y: &Tensor) {
 /// A convolution's weight in the matrix kernel's input layout,
 /// `[in_channels * taps, out_channels]`, and its bias.
 pub(crate) struct ConvWeights {
-    transposed: Vec<f32>,
+    transposed: Matrix,
     bias: Vec<f32>,
 }
 
@@ -677,13 +693,30 @@ enum Store {
 }
 
 impl ConvWeights {
-    /// `weight` is `[out_channels, in_channels, taps...]`.
+    /// `weight` is `[out_channels, in_channels, taps...]`, in f32.
     pub(crate) fn new(weight: &[f32], bias: Vec<f32>) -> Self {
+        Self::from_matrix(MatrixRef::F32(weight), bias)
+    }
+
+    /// `{prefix}.weight` and `{prefix}.bias`, the weight as `load_matrix`
+    /// gives it.
+    pub(crate) fn load(weights: &Weights, prefix: &str) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let weight = load_matrix(weights, &format!("{prefix}.weight"))
+            .with_context(|| format!("missing weight {prefix}.weight"))?;
+        let bias = weights
+            .tensor(&format!("{prefix}.bias"))
+            .with_context(|| format!("missing weight {prefix}.bias"))?
+            .into_data();
+        Ok(Self::from_matrix(weight.as_ref(), bias))
+    }
+
+    fn from_matrix(weight: MatrixRef<'_>, bias: Vec<f32>) -> Self {
         assert!(!bias.is_empty(), "convolution output channels");
         assert_eq!(weight.len() % bias.len(), 0, "convolution weight shape");
         let columns = weight.len() / bias.len();
         Self {
-            transposed: transpose_weight(weight, columns, bias.len()),
+            transposed: weight.transposed(bias.len(), columns),
             bias,
         }
     }
@@ -703,7 +736,7 @@ impl ConvWeights {
     ) -> Tensor {
         conv1d_columns(
             x,
-            &self.transposed,
+            self.transposed.as_ref(),
             &self.bias,
             (kernel, stride, dilation),
             padding,
@@ -722,7 +755,7 @@ impl ConvWeights {
     ) -> Tensor {
         conv1d_columns(
             x,
-            &self.transposed,
+            self.transposed.as_ref(),
             &self.bias,
             (kernel, stride, dilation),
             padding,
@@ -740,7 +773,7 @@ impl ConvWeights {
     ) -> Tensor {
         conv2d_columns(
             x,
-            &self.transposed,
+            self.transposed.as_ref(),
             &self.bias,
             kernel,
             stride,
@@ -759,7 +792,7 @@ impl ConvWeights {
     ) -> Tensor {
         conv2d_columns(
             x,
-            &self.transposed,
+            self.transposed.as_ref(),
             &self.bias,
             kernel,
             stride,
@@ -793,7 +826,7 @@ impl ConvWeights {
         let out_channels = self.bias.len();
         assert_eq!(out_channels, 2 * channels, "pointwise GLU channels");
         assert_eq!(
-            self.transposed.len(),
+            self.transposed.as_ref().len(),
             channels * out_channels,
             "pointwise weight"
         );
@@ -812,9 +845,9 @@ impl ConvWeights {
                     }
                 }
                 let tile_output = &mut tile_output[..rows * out_channels];
-                crate::matmul::matmul(
+                matmul_by(
                     patches,
-                    &self.transposed,
+                    self.transposed.as_ref(),
                     tile_output,
                     rows,
                     channels,
@@ -909,7 +942,7 @@ pub fn conv1d(
     let transposed = transpose_weight(weight, columns, out_channels);
     conv1d_columns(
         x,
-        &transposed,
+        MatrixRef::F32(&transposed),
         bias,
         (kernel, stride, dilation),
         (padding, padding),
@@ -923,7 +956,7 @@ pub fn conv1d(
 /// its end.
 fn conv1d_columns(
     x: &Tensor,
-    weight_transposed: &[f32],
+    weight_transposed: MatrixRef<'_>,
     bias: &[f32],
     taps: (usize, usize, usize),
     padding: (usize, usize),
@@ -981,7 +1014,7 @@ fn conv1d_columns(
                 }
             }
             let tile_output = &mut tile_output[..rows * out_channels];
-            crate::matmul::matmul(
+            matmul_by(
                 patches,
                 weight_transposed,
                 tile_output,
@@ -1024,13 +1057,21 @@ pub fn conv2d(
     assert_eq!(bias.len(), out_channels, "conv2d bias");
     let columns = x.dim(1) * kernel.0 * kernel.1;
     let transposed = transpose_weight(weight, columns, out_channels);
-    conv2d_columns(x, &transposed, bias, kernel, stride, pad, Store::Plain)
+    conv2d_columns(
+        x,
+        MatrixRef::F32(&transposed),
+        bias,
+        kernel,
+        stride,
+        pad,
+        Store::Plain,
+    )
 }
 
 /// `conv2d` with the weight already `[in_channels * kh * kw, out_channels]`.
 fn conv2d_columns(
     x: &Tensor,
-    weight_transposed: &[f32],
+    weight_transposed: MatrixRef<'_>,
     bias: &[f32],
     kernel: (usize, usize),
     stride: (usize, usize),
@@ -1109,7 +1150,7 @@ fn conv2d_columns(
             }
 
             let tile_output = &mut tile_output[..rows * out_channels];
-            crate::matmul::matmul(
+            matmul_by(
                 patches,
                 weight_transposed,
                 tile_output,
@@ -1143,6 +1184,25 @@ pub fn conv_transpose1d(
     kernel: usize,
     stride: usize,
 ) -> Tensor {
+    conv_transpose1d_by(
+        x,
+        MatrixRef::F32(weight),
+        bias,
+        out_channels,
+        kernel,
+        stride,
+    )
+}
+
+/// `conv_transpose1d` with a weight in either format of `Matrix`.
+pub(crate) fn conv_transpose1d_by(
+    x: &Tensor,
+    weight: MatrixRef<'_>,
+    bias: &[f32],
+    out_channels: usize,
+    kernel: usize,
+    stride: usize,
+) -> Tensor {
     let batch = x.dim(0);
     let in_channels = x.dim(1);
     let time = x.dim(2);
@@ -1168,7 +1228,7 @@ pub fn conv_transpose1d(
             }
             // `weight` is [Cin, Cout, kernel], i.e. already [Cin, Cout*kernel].
             let block = &mut block[..rows * contributions];
-            crate::matmul::matmul(input, weight, block, rows, in_channels, contributions);
+            matmul_by(input, weight, block, rows, in_channels, contributions);
             for position in start..end {
                 let row = position - start;
                 for channel in 0..out_channels {
@@ -1196,6 +1256,25 @@ pub fn conv_transpose1d(
 pub fn conv_transpose2d(
     x: &Tensor,
     weight: &[f32],
+    bias: &[f32],
+    out_channels: usize,
+    kernel: (usize, usize),
+    stride: (usize, usize),
+) -> Tensor {
+    conv_transpose2d_by(
+        x,
+        MatrixRef::F32(weight),
+        bias,
+        out_channels,
+        kernel,
+        stride,
+    )
+}
+
+/// `conv_transpose2d` with a weight in either format of `Matrix`.
+pub(crate) fn conv_transpose2d_by(
+    x: &Tensor,
+    weight: MatrixRef<'_>,
     bias: &[f32],
     out_channels: usize,
     kernel: (usize, usize),
@@ -1234,7 +1313,7 @@ pub fn conv_transpose2d(
             }
             // `weight` is [Cin, Cout, kH, kW], i.e. already [Cin, Cout*kH*kW].
             let block = &mut block[..rows * contributions];
-            crate::matmul::matmul(input, weight, block, rows, in_channels, contributions);
+            matmul_by(input, weight, block, rows, in_channels, contributions);
             for position in start..end {
                 let row = position - start;
                 let source_h = position / width;

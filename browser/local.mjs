@@ -5,7 +5,7 @@
 // `session.accept_samples` takes them in plan order, as `splitSegments`
 // takes the cloud's responses.
 
-/// Workers for this device. Each worker holds about 332 MiB of WASM memory,
+/// Workers for this device. Each worker holds about 240 MiB of WASM memory,
 /// and more than four workers gave no more speed in a test on an 8-core Mac.
 export function poolSize(nav = globalThis.navigator) {
     const touchMac = nav?.maxTouchPoints > 1 && /Macintosh/.test(nav?.userAgent || '');

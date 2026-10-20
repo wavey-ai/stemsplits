@@ -35,6 +35,9 @@ fn load(weights: &Weights, name: &str) -> Result<Vec<f32>> {
         .map(|tensor| tensor.into_data())
 }
 
+/// The DConv weights stay f32 in each build: the frequency branch runs each
+/// DConv convolution once for each frequency row, and f16 weights would
+/// widen again for each row.
 fn load_conv(weights: &Weights, prefix: &str) -> Result<ConvWeights> {
     Ok(ConvWeights::new(
         &load(weights, &format!("{prefix}.weight"))?,

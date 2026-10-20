@@ -107,6 +107,7 @@ the model during one segment, from a counting allocator, with one thread.
 | `b6eb249` | 334.1 MiB | 681.1 MiB | 450.2 MiB |
 | each activation kept once | 335.2 MiB | 335.2 MiB | 125.4 MiB |
 | each tensor widened alone | 169.3 MiB | 332.4 MiB | 125.4 MiB |
+| f16 weight matrices in WASM | 90.4 MiB | 240.4 MiB | 125.4 MiB |
 
 - Each change gave the output bits of `b6eb249` for the five segments, in
   WASM and in the native build with one and two threads.
@@ -124,6 +125,7 @@ segments. Instructions retired, cycles and user time come from
 | --- | ---: | ---: | ---: | ---: |
 | each activation kept once | 2 | 0.975 | 0.938 | 0.945 |
 | cache-blocked GEMM in SIMD128 | 2 | 0.876 | 0.739 | 0.735 |
+| f16 weight matrices in WASM | 2 | 1.002 | 0.981 | 0.973 |
 
 The GEMM alone, in Node, for shapes of the model. Each figure is the
 fastest of three runs of the kernel, in CPU time for one call.

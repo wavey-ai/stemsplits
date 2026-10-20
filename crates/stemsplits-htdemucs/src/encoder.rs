@@ -19,20 +19,6 @@ pub struct EncLayer {
     rewrite: ConvWeights,
 }
 
-fn load(weights: &Weights, name: &str) -> Result<Vec<f32>> {
-    weights
-        .tensor(name)
-        .with_context(|| format!("missing weight {name}"))
-        .map(|tensor| tensor.into_data())
-}
-
-fn load_conv(weights: &Weights, prefix: &str) -> Result<ConvWeights> {
-    Ok(ConvWeights::new(
-        &load(weights, &format!("{prefix}.weight"))?,
-        load(weights, &format!("{prefix}.bias"))?,
-    ))
-}
-
 impl EncLayer {
     /// `prefix` is `encoder.i` or `tencoder.i`. `chout` is the output
     /// channels; `context_enc` is 0 for HTDemucs, so the rewrite is 1x1.
@@ -46,9 +32,9 @@ impl EncLayer {
     ) -> Result<Self> {
         Ok(Self {
             freq,
-            conv: load_conv(weights, &format!("{prefix}.conv"))?,
+            conv: ConvWeights::load(weights, &format!("{prefix}.conv"))?,
             dconv: DConv::load(weights, &format!("{prefix}.dconv"), chout, compress, depth)?,
-            rewrite: load_conv(weights, &format!("{prefix}.rewrite"))?,
+            rewrite: ConvWeights::load(weights, &format!("{prefix}.rewrite"))?,
         })
     }
 

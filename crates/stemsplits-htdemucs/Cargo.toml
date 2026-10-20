@@ -11,6 +11,7 @@ stemsplits-model = { path = "../stemsplits-model" }
 stemsplits-stft = { path = "../stemsplits-stft" }
 stemsplits-demucs = { path = "../stemsplits-demucs" }
 anyhow.workspace = true
+half = "2"
 libm = "0.2"
 
 [build-dependencies]

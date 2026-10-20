@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::ops::{add_scaled_last, gelu, group_norm_sequence, layer_norm, Linear};
+use crate::ops::{add_scaled_last, gelu, group_norm_sequence, layer_norm, load_matrix, Linear};
 use crate::tensor::Tensor;
 use stemsplits_model::Weights;
 
@@ -153,14 +153,16 @@ fn load_norms(weights: &Weights, prefix: &str) -> Result<Norms> {
 }
 
 fn load_attention(weights: &Weights, prefix: &str) -> Result<AttentionWeights> {
-    let weight = load(weights, &format!("{prefix}.in_proj_weight"))?;
+    let name = format!("{prefix}.in_proj_weight");
+    let weight = load_matrix(weights, &name).with_context(|| format!("missing weight {name}"))?;
     let bias = load(weights, &format!("{prefix}.in_proj_bias"))?;
     assert_eq!(bias.len() % 3, 0, "attention projection shape");
     let dim = bias.len() / 3;
+    let weight = weight.as_ref();
     assert_eq!(weight.len(), 3 * dim * dim, "attention projection weight");
     let projection = |offset: usize| {
         Linear::new(
-            &weight[offset * dim * dim..(offset + 1) * dim * dim],
+            weight.slice(offset * dim * dim..(offset + 1) * dim * dim),
             bias[offset * dim..(offset + 1) * dim].to_vec(),
         )
     };
@@ -173,8 +175,10 @@ fn load_attention(weights: &Weights, prefix: &str) -> Result<AttentionWeights> {
 }
 
 fn load_linear(weights: &Weights, prefix: &str) -> Result<Linear> {
+    let name = format!("{prefix}.weight");
+    let weight = load_matrix(weights, &name).with_context(|| format!("missing weight {name}"))?;
     Ok(Linear::new(
-        &load(weights, &format!("{prefix}.weight"))?,
+        weight.as_ref(),
         load(weights, &format!("{prefix}.bias"))?,
     ))
 }

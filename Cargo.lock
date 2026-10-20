@@ -611,6 +611,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
+ "half",
  "libm",
  "serde_json",
  "stemsplits-demucs",

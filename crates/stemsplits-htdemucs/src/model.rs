@@ -6,7 +6,7 @@
 //! audio channels × real/imag) and the denormalised waveform branch (8
 //! channels). The caller does `time + iSTFT(freq) * sqrt(fft_size)` per stem.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::decoder::DecLayer;
 use crate::encoder::{EncLayer, FrequencyEmbedding};
@@ -22,16 +22,8 @@ struct ChannelConv {
 
 impl ChannelConv {
     fn load(weights: &Weights, prefix: &str) -> Result<Self> {
-        let weight = weights
-            .tensor(&format!("{prefix}.weight"))
-            .with_context(|| format!("missing {prefix}.weight"))?
-            .into_data();
-        let bias = weights
-            .tensor(&format!("{prefix}.bias"))
-            .with_context(|| format!("missing {prefix}.bias"))?
-            .into_data();
         Ok(Self {
-            conv: ConvWeights::new(&weight, bias),
+            conv: ConvWeights::load(weights, prefix)?,
         })
     }
 

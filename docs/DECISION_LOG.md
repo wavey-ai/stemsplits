@@ -90,14 +90,30 @@ That peak was in the frequency DConv of the last decoder layer.
 - Each worker detaches its buffer with `transfer(0)` once its model is
   built, so the browser frees it at once.
 
+### Decision: keep the weight matrices f16 in WASM
+
+- After the earlier changes, the f32 weights were 160 MiB of the 332 MiB of
+  a worker.
+- On wasm32, each matrix that the GEMM takes as `b` keeps its f16 bits: the
+  Linear layers, the convolutions of the encoders and the decoders, the
+  transposed convolutions and the channel convolutions.
+- The GEMM widens 16 values at a time as it packs a panel of `b`. The
+  SIMD128 widening gives the bits of `half::f16::to_f32`, and a test checks
+  each of the 65,536 f16 values. Shapes outside the blocks widen all of `b`
+  first.
+- The DConv weights and the vectors stay f32. The frequency branch runs each
+  DConv convolution once for each frequency row.
+- The native build keeps f32 weights.
+
 ### Result
 
 - The peak of live heap bytes above the model fell from 450.2 MiB to
   125.4 MiB. The peak is now in a transformer feed-forward, and the eight
   skips are 88.5 MiB of it.
 - The WASM memory after five segments fell from 681.1 MiB to 335.2 MiB with
-  the activation change, and to 332.4 MiB with the load change. After the
-  load, it is 169.3 MiB, against 334.1 MiB before.
+  the activation change, to 332.4 MiB with the load change, and to
+  240.4 MiB with the f16 weight matrices. After the load, it is 90.4 MiB,
+  against 334.1 MiB before.
 - In WebKit, the WebContent process of a split with four workers peaked at
   1,454 MB, against 3,312 MB, and kept 42 MB after the split, against
   1,088 MB. With one worker, it peaked at 460 MB, against 961 MB.

@@ -209,6 +209,30 @@ impl Weights {
         })
     }
 
+    /// A tensor's stored f16 values as bits, without widening, when the blob
+    /// is f16.
+    pub fn tensor_f16(&self, name: &str) -> Option<Vec<u16>> {
+        if element_size(&self.bundle) != 2 {
+            return None;
+        }
+        let meta = &self.bundle.tensors[*self.index.get(name)?];
+        let range = meta.offset..meta.offset + meta.count * 2;
+        let bits = |bytes: &[u8]| -> Vec<u16> {
+            bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect()
+        };
+        Some(match &self.blob {
+            Blob::Bytes(bytes) => bits(&bytes[range]),
+            Blob::Reader(read) => {
+                let mut bytes = vec![0u8; range.len()];
+                read(range.start, &mut bytes);
+                bits(&bytes)
+            }
+        })
+    }
+
     pub fn parameter_count(&self) -> usize {
         self.bundle.tensors.iter().map(|tensor| tensor.count).sum()
     }
@@ -397,6 +421,11 @@ mod tests {
         })
         .unwrap();
         for weights in [&held, &read] {
+            let stored: Vec<u16> = a
+                .iter()
+                .map(|v| half::f16::from_f32(*v).to_bits())
+                .collect();
+            assert_eq!(weights.tensor_f16("a").unwrap(), stored);
             assert_eq!(bits(weights.tensor("a").unwrap().data()), expected(&a));
             assert_eq!(
                 bits(&weights.tensor("b").unwrap().into_data()),
