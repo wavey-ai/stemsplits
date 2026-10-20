@@ -30,11 +30,29 @@ stride of `n` floats.
 - `cargo test --target wasm32-wasip1` runs the tests in WASM, through the
   WASI of Node.
 
+### Decision: GELU four values at a time in SIMD128
+
+- GELU was the largest part of a WASM segment after the GEMM, with
+  `libm::erff` for each value.
+- `simd128_erf::erf4` computes each branch of `libm::erff`, and of the
+  `libm::expf` that it calls, with the f32 operations of `neon_erf` in each
+  lane. Each lane keeps the result of its own branch. The test
+  `simd128_erf4_equals_libm_erff_for_every_finite_f32` checks each finite
+  f32 in WASM.
+- When each lane is below 1.25, `erf4` skips the branch of `erfc2`, with its
+  two exponentials and three divisions.
+- A SIMD128 `exp` of the same form took 2.10 ns for each value in V8,
+  against 1.93 ns for the scalar `exp`. The softmax and the GLU keep the
+  scalar `exp`.
+
 ### Result
 
-- A segment takes 0.735 of the CPU time of the build before, with 0.876 of
-  the instructions, in Node on an M1. The GEMM alone runs two to four times
-  as fast for the largest shapes of the model.
+- With the GEMM, a segment takes 0.735 of the CPU time of the build before,
+  with 0.876 of the instructions, in Node on an M1. The GEMM alone runs two
+  to four times as fast for the largest shapes of the model.
+- With GELU, a segment takes 0.969 of the user time of the build before,
+  with 0.950 of the instructions. The GELU pass alone is 1.39 to 1.57
+  times as fast on normal inputs with a standard deviation of 1 and of 2.
 - Five segments gave the output bits of `b6eb249` in WASM. The native
   kernels are the same as before. The measurements are in
   [`BENCHMARKS.md`](BENCHMARKS.md), "WASM memory".

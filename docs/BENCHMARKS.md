@@ -126,6 +126,7 @@ segments. Instructions retired, cycles and user time come from
 | each activation kept once | 2 | 0.975 | 0.938 | 0.945 |
 | cache-blocked GEMM in SIMD128 | 2 | 0.876 | 0.739 | 0.735 |
 | f16 weight matrices in WASM | 2 | 1.002 | 0.981 | 0.973 |
+| GELU in SIMD128 | 2 | 0.950 | 0.966 | 0.969 |
 
 The GEMM alone, in Node, for shapes of the model. Each figure is the
 fastest of three runs of the kernel, in CPU time for one call.

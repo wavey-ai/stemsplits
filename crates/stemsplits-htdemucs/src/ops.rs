@@ -23,7 +23,10 @@ fn gelu_one(value: f32) -> f32 {
     0.5 * value * (1.0 + libm::erff(value * FRAC_1_SQRT_2))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 fn gelu_in_place(values: &mut [f32]) {
     for value in values {
         *value = gelu_one(*value);
@@ -53,6 +56,239 @@ fn gelu_in_place(values: &mut [f32]) {
     }
     for value in chunks.into_remainder() {
         *value = gelu_one(*value);
+    }
+}
+
+/// `gelu_one` four values at a time with `simd128_erf::erf4`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn gelu_in_place(values: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let mut chunks = values.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        if chunk.iter().any(|value| !value.is_finite()) {
+            for value in chunk {
+                *value = gelu_one(*value);
+            }
+            continue;
+        }
+        // SAFETY: the chunk holds four values.
+        unsafe {
+            let v = v128_load(chunk.as_ptr() as *const v128);
+            let erf = simd128_erf::erf4(f32x4_mul(v, f32x4_splat(FRAC_1_SQRT_2)));
+            let y = f32x4_mul(
+                f32x4_mul(v, f32x4_splat(0.5)),
+                f32x4_add(f32x4_splat(1.0), erf),
+            );
+            v128_store(chunk.as_mut_ptr() as *mut v128, y);
+        }
+    }
+    for value in chunks.into_remainder() {
+        *value = gelu_one(*value);
+    }
+}
+
+/// `libm::erff` and the `libm::expf` it calls, in SIMD128: the operations of
+/// `neon_erf`, lane for lane. Each lane gives the bits of `libm::erff`. The
+/// lanes must be finite.
+// The constants keep the digits of `libm`, so each f32 is the same.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::excessive_precision)]
+pub(crate) mod simd128_erf {
+    use core::arch::wasm32::*;
+
+    const ERX: f32 = 8.4506291151e-01;
+    const EFX8: f32 = 1.0270333290e+00;
+    const PP: [f32; 5] = [
+        1.2837916613e-01,
+        -3.2504209876e-01,
+        -2.8481749818e-02,
+        -5.7702702470e-03,
+        -2.3763017452e-05,
+    ];
+    const QQ: [f32; 5] = [
+        3.9791721106e-01,
+        6.5022252500e-02,
+        5.0813062117e-03,
+        1.3249473704e-04,
+        -3.9602282413e-06,
+    ];
+    const PA: [f32; 7] = [
+        -2.3621185683e-03,
+        4.1485610604e-01,
+        -3.7220788002e-01,
+        3.1834661961e-01,
+        -1.1089469492e-01,
+        3.5478305072e-02,
+        -2.1663755178e-03,
+    ];
+    const QA: [f32; 6] = [
+        1.0642088205e-01,
+        5.4039794207e-01,
+        7.1828655899e-02,
+        1.2617121637e-01,
+        1.3637083583e-02,
+        1.1984500103e-02,
+    ];
+    const RA: [f32; 8] = [
+        -9.8649440333e-03,
+        -6.9385856390e-01,
+        -1.0558626175e+01,
+        -6.2375331879e+01,
+        -1.6239666748e+02,
+        -1.8460508728e+02,
+        -8.1287437439e+01,
+        -9.8143291473e+00,
+    ];
+    const SA: [f32; 8] = [
+        1.9651271820e+01,
+        1.3765776062e+02,
+        4.3456588745e+02,
+        6.4538726807e+02,
+        4.2900814819e+02,
+        1.0863500214e+02,
+        6.5702495575e+00,
+        -6.0424413532e-02,
+    ];
+    const RB: [f32; 7] = [
+        -9.8649431020e-03,
+        -7.9928326607e-01,
+        -1.7757955551e+01,
+        -1.6063638306e+02,
+        -6.3756646729e+02,
+        -1.0250950928e+03,
+        -4.8351919556e+02,
+    ];
+    const SB: [f32; 7] = [
+        3.0338060379e+01,
+        3.2579251099e+02,
+        1.5367296143e+03,
+        3.1998581543e+03,
+        2.5530502930e+03,
+        4.7452853394e+02,
+        -2.2440952301e+01,
+    ];
+
+    #[inline(always)]
+    fn n(value: f32) -> v128 {
+        f32x4_splat(value)
+    }
+
+    #[inline(always)]
+    fn add(a: v128, b: v128) -> v128 {
+        f32x4_add(a, b)
+    }
+
+    #[inline(always)]
+    fn mul(a: v128, b: v128) -> v128 {
+        f32x4_mul(a, b)
+    }
+
+    /// `c[0] + s * (c[1] + s * (... + s * c[last]))`, innermost first.
+    #[inline(always)]
+    fn horner(s: v128, c: &[f32]) -> v128 {
+        let mut acc = n(c[c.len() - 1]);
+        for &coefficient in c[..c.len() - 1].iter().rev() {
+            acc = add(n(coefficient), mul(s, acc));
+        }
+        acc
+    }
+
+    /// `1 + s * (c[0] + s * (... + s * c[last]))`.
+    #[inline(always)]
+    fn one_plus(s: v128, c: &[f32]) -> v128 {
+        add(n(1.0), mul(s, horner(s, c)))
+    }
+
+    /// `libm::expf` for `|x| < 87.33` with a result above 2^-126.
+    #[inline(always)]
+    fn expf4(x: v128) -> v128 {
+        const LN2_HI: f32 = 6.9314575195e-01;
+        const LN2_LO: f32 = 1.4286067653e-06;
+        const INV_LN2: f32 = 1.4426950216e+00;
+        const P1: f32 = 1.6666625440e-1;
+        const P2: f32 = -2.7667332906e-3;
+        let sign = u32x4_shr(x, 31);
+        let hx = v128_and(x, u32x4_splat(0x7fff_ffff));
+        // k for |x| > 1.5 ln 2: `(INV_LN2 * x + HALF[sign]) as i32`.
+        let half = v128_bitselect(n(0.5), n(-0.5), u32x4_eq(sign, u32x4_splat(0)));
+        let k_far = i32x4_trunc_sat_f32x4(add(mul(n(INV_LN2), x), half));
+        // k for 0.5 ln 2 < |x| <= 1.5 ln 2: `1 - sign - sign`.
+        let k_near = i32x4_sub(i32x4_sub(i32x4_splat(1), sign), sign);
+        let far = u32x4_gt(hx, u32x4_splat(0x3f85_1592));
+        let reduce = u32x4_gt(hx, u32x4_splat(0x3eb1_7218));
+        let k = v128_bitselect(k_far, k_near, far);
+        let k = v128_bitselect(k, i32x4_splat(0), reduce);
+        let kf = f32x4_convert_i32x4(k);
+        let hi_reduced = f32x4_sub(x, mul(kf, n(LN2_HI)));
+        let lo_reduced = mul(kf, n(LN2_LO));
+        let hi = v128_bitselect(hi_reduced, x, reduce);
+        let lo = v128_bitselect(lo_reduced, n(0.0), reduce);
+        let r = v128_bitselect(f32x4_sub(hi_reduced, lo_reduced), x, reduce);
+        let xx = mul(r, r);
+        let c = f32x4_sub(r, mul(xx, add(n(P1), mul(xx, n(P2)))));
+        let q = f32x4_div(mul(r, c), f32x4_sub(n(2.0), c));
+        let y = add(n(1.0), add(f32x4_sub(q, lo), hi));
+        // `scalbnf(y, k)` for k in the normal range.
+        let scale = i32x4_shl(i32x4_add(k, i32x4_splat(0x7f)), 23);
+        let y = mul(y, scale);
+        // |x| <= 2^-14: `1 + x`.
+        let tiny = u32x4_le(hx, u32x4_splat(0x3900_0000));
+        v128_bitselect(add(n(1.0), x), y, tiny)
+    }
+
+    #[inline(always)]
+    pub(crate) fn erf4(x: v128) -> v128 {
+        let ix = v128_and(x, u32x4_splat(0x7fff_ffff));
+        let sign_bit = v128_and(x, u32x4_splat(0x8000_0000));
+        let ax = ix;
+
+        // |x| < 2^-28.
+        let tiny = mul(add(mul(n(8.0), x), mul(n(EFX8), x)), n(0.125));
+        // |x| < 0.84375.
+        let z = mul(x, x);
+        let r = horner(z, &PP);
+        let s = one_plus(z, &QQ);
+        let small = add(x, mul(x, f32x4_div(r, s)));
+        if u32x4_all_true(u32x4_lt(ix, u32x4_splat(0x3f58_0000))) {
+            return v128_bitselect(tiny, small, u32x4_lt(ix, u32x4_splat(0x3180_0000)));
+        }
+        // |x| < 1.25: `1 - erfc1(x)`.
+        let s1 = f32x4_sub(ax, n(1.0));
+        let p = horner(s1, &PA);
+        let q = one_plus(s1, &QA);
+        let erfc1 = f32x4_sub(n(1.0 - ERX), f32x4_div(p, q));
+        // Each lane below 1.25 takes one of the branches above, so the
+        // result is complete here.
+        if u32x4_all_true(u32x4_lt(ix, u32x4_splat(0x3fa0_0000))) {
+            let large = v128_xor(f32x4_sub(n(1.0), erfc1), sign_bit);
+            let result = v128_bitselect(small, large, u32x4_lt(ix, u32x4_splat(0x3f58_0000)));
+            return v128_bitselect(tiny, result, u32x4_lt(ix, u32x4_splat(0x3180_0000)));
+        }
+        // |x| < 6: `1 - erfc2(x)`.
+        let s2 = f32x4_div(n(1.0), mul(ax, ax));
+        let near = u32x4_lt(ix, u32x4_splat(0x4036_db6d));
+        let r2 = v128_bitselect(horner(s2, &RA), horner(s2, &RB), near);
+        let big_s = v128_bitselect(one_plus(s2, &SA), one_plus(s2, &SB), near);
+        let z2 = v128_and(ix, u32x4_splat(0xffff_e000));
+        let first = expf4(f32x4_sub(mul(f32x4_neg(z2), z2), n(0.5625)));
+        let second = expf4(add(
+            mul(f32x4_sub(z2, ax), add(z2, ax)),
+            f32x4_div(r2, big_s),
+        ));
+        let erfc2 = f32x4_div(mul(first, second), ax);
+        let erfc = v128_bitselect(erfc1, erfc2, u32x4_lt(ix, u32x4_splat(0x3fa0_0000)));
+        let large = f32x4_sub(n(1.0), erfc);
+        // |x| >= 6.
+        let large = v128_bitselect(
+            large,
+            n(1.0 - f32::from_bits(0x0380_0000)),
+            u32x4_lt(ix, u32x4_splat(0x40c0_0000)),
+        );
+        // `-y` for a negative x.
+        let large = v128_xor(large, sign_bit);
+
+        let result = v128_bitselect(small, large, u32x4_lt(ix, u32x4_splat(0x3f58_0000)));
+        v128_bitselect(tiny, result, u32x4_lt(ix, u32x4_splat(0x3180_0000)))
     }
 }
 
@@ -1417,6 +1653,36 @@ mod tests {
             workers.into_iter().map(|w| w.join().unwrap()).sum()
         });
         assert_eq!(failures, 0);
+    }
+
+    /// Every finite f32 against `libm::erff`:
+    /// `cargo test --release --target wasm32-wasip1 -p stemsplits-htdemucs -- --ignored simd128_erf4`.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    #[ignore]
+    fn simd128_erf4_equals_libm_erff_for_every_finite_f32() {
+        use core::arch::wasm32::*;
+        let mut failures = Vec::new();
+        for bits in (0..=u32::MAX).step_by(4) {
+            let x: [f32; 4] = std::array::from_fn(|i| f32::from_bits(bits + i as u32));
+            if x.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let mut got = [0.0f32; 4];
+            // SAFETY: both arrays hold four values.
+            unsafe {
+                v128_store(
+                    got.as_mut_ptr() as *mut v128,
+                    simd128_erf::erf4(v128_load(x.as_ptr() as *const v128)),
+                )
+            };
+            for i in 0..4 {
+                if got[i].to_bits() != libm::erff(x[i]).to_bits() && failures.len() < 8 {
+                    failures.push(x[i].to_bits());
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:08x?}");
     }
 
     #[test]
