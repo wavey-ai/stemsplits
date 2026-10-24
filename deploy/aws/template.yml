@@ -140,7 +140,7 @@ Resources:
             ResponseParameters:
               method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key'"
               method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
-              method.response.header.Access-Control-Allow-Origin: "'https://yl.vin'"
+              method.response.header.Access-Control-Allow-Origin: "'https://bitneedle.com'"
             ResponseTemplates:
               application/json: ''
       MethodResponses:
@@ -165,7 +165,7 @@ Resources:
         IntegrationResponses:
           - StatusCode: '200'
             ResponseParameters:
-              method.response.header.Access-Control-Allow-Origin: "'https://yl.vin'"
+              method.response.header.Access-Control-Allow-Origin: "'https://bitneedle.com'"
             ResponseTemplates:
               application/json: 'ok'
       MethodResponses:

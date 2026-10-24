@@ -1,4 +1,4 @@
-//! Authenticated segment requests for yl.vin. The AWS key stays in a Worker secret.
+//! Authenticated segment requests for bitneedle.com. The AWS key stays in a Worker secret.
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use worker::*;

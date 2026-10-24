@@ -1,4 +1,4 @@
-name = "yl-vin-stems"
+name = "bitneedle-stems"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-09-17"
 account_id = "c57bb20727aa3564966d2bb693abddce"
@@ -15,7 +15,7 @@ cpu_ms = 200
 enabled = false
 
 [vars]
-PUBLIC_ORIGIN = "https://yl.vin"
+PUBLIC_ORIGIN = "https://bitneedle.com"
 STEMS_ENDPOINT_EU_NORTH_1 = "https://d23dlwkayd.execute-api.eu-north-1.amazonaws.com/prod/separate"
 STEMS_ENDPOINT_EU_WEST_1 = "https://90fxuid4p7.execute-api.eu-west-1.amazonaws.com/prod/separate"
 STEMS_ENDPOINT_US_EAST_1 = "https://4hl3b12xjc.execute-api.us-east-1.amazonaws.com/prod/separate"
@@ -24,10 +24,10 @@ STEMS_ENDPOINT_AP_SOUTHEAST_1 = "https://hiseyuysng.execute-api.ap-southeast-1.a
 
 [[services]]
 binding = "IDENTITY"
-service = "yl-vin-id"
+service = "bitneedle-id"
 
 [[unsafe.bindings]]
 name = "STEMS_LIMITER"
 type = "ratelimit"
-namespace_id = "2026092401"
+namespace_id = "2026101204"
 simple = { limit = 360, period = 60 }
