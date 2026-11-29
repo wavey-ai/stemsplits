@@ -4,6 +4,71 @@ Why this repository exists, what it is made of, and the order it is being
 built in. Newest decisions at the top of each section. Dates are when the
 decision was made.
 
+## 2026-11-29 — Aggressive WASM kernel pass and optional relaxed-SIMD
+
+### Context
+
+On Apple M4 in Node 26, a single 7.8 s segment at `b10d463` took 8.21 s
+(RTF 1.05, 187.7 B instructions, 33.9 B cycles). V8 CPU profiling showed:
+
+- 69.7% of samples in the GEMM (`kernel_4x16` + panel packing + f16 widening),
+  including repacking `K`/`V` 42× per attention head and widening f16 weights
+  with a 14-op NaN/Inf/subnormal check on every `b` pack;
+- 14.3% in non-GEMM elementwise and layout loops (`im2col`, `conv_transpose`,
+  `store_tile`, `group_norm`, `layer_norm`, `glu`, `softmax`, `gelu`, and
+  `rustfft` scalar FFTs);
+- 2,720 DConv calls falling through to unblocked/scalar edge paths for
+  `n = 6, 12, 24` and repacking F32 weights every call.
+
+### Decision: pre-packed weights, SIMD128 kernels across the whole pipeline, and spill-free `kernel_4x16`
+
+- **Pre-packed weight matrices**: `Matrix::F16Packed` stores f16 weights in
+  `[n/16, k, 16]` panel-major layout at load time (zero extra memory) with a
+  load-time finiteness flag so `widen4_finite` replaces 14-op `widen4` with
+  4 ops. `Matrix::F32Packed` pre-packs small F32 DConv weights into full
+  `[k, 16]` panels plus a 4-aligned tail panel, eliminating runtime `b`
+  packing and routing `n % 16 != 0` through `kernel_4x_partial` instead of
+  scalar `dot`.
+- **Spill-free `kernel_4x16`**: marked `#[inline(never)]` with column-outer
+  unroll×2 (`16` accumulators + `8` broadcasts + `2` panel vectors = `26`
+  live `v128` registers), eliminating V8 TurboFan ARM64 NEON stack spills
+  while halving loop interrupt checks. `pack_a4` uses SIMD128 4×4 transposes;
+  `NC` increases from `512` to `1024`; `tail_rows_f16` / `tail_rows_f32`
+  eliminate `WIDE` allocation for `m % 4 != 0`.
+- **Attention & softmax**: `pack_k_transposed_16` and `pack_v_16` pre-pack
+  `K` and `V` once per head into `gemm_f32_prepacked` (eliminating
+  `keys_transposed` and 42× repacking). `softmax_rows` uses L1-friendly
+  single-row SIMD128 `row_max_simd` + `exp4_nonpos` + reciprocal multiply.
+- **Convolutions, norms, GLU, GELU, STFT**: vectorized `exp_in_place`,
+  `glu`, fused `add_scaled_glu` (no intermediate tensor in DConv),
+  `group_norm` / `layer_norm` / `group_norm_sequence` (4× `f64x2` lanes),
+  4×4 SIMD `transpose_ch_to_pos` and `store_tile`, branchless interior
+  `im2col_1d` / `im2col_2d`, SIMD `conv_transpose1d_by` /
+  `conv_transpose2d_by`, reusable `SMALL_CONV1D` scratch for DConv, 2× ILP
+  `erf4_small_pair` in `gelu_in_place`, hoisted trig in `sin_embedding_*`,
+  `upsample_owned` (eliminating a 5.5 MB clone), and `rustfft`'s `wasm_simd`
+  feature with precomputed inverse STFT weights and SIMD overlap-add.
+- **Optional `+relaxed-simd` build with Safari fallback**: `madd(a, b, acc)`
+  uses `f32x4_relaxed_madd` under `target_feature = "relaxed-simd"` and
+  separate `f32x4_add(acc, f32x4_mul(a, b))` under standard `+simd128`.
+  `browser/local.mjs` adds `supportsRelaxedSimd()` (`WebAssembly.validate`
+  on a 36-byte probe module) and an optional `relaxedWasmUrl` parameter on
+  `splitSegmentsLocal`, automatically choosing hardware FMA on Chrome, Edge,
+  and Firefox while keeping Safari/WebKit on the standard `+simd128` binary.
+
+### Result
+
+- **Standard `+simd128` (Safari-safe)**: 6.58 s/segment (RTF 0.84, **1.25×
+  faster** than `b10d463`), −20.3% instructions, −19.9% cycles, 2.3× faster
+  model load (0.056 s vs 0.131 s), WASM peak memory 247.1 MiB (vs 240.4 MiB),
+  parity −120.9 dB (`1.61e-6` max diff) against single-thread native.
+- **`+simd128,+relaxed-simd` (Chrome/Edge/Firefox/Node)**: 4.64 s/segment
+  (RTF 0.59, **1.77× faster** than `b10d463` and **1.70× faster** than
+  single-thread native C `kernels/gemm.c`), −37.0% instructions, −42.7%
+  cycles (IPC 6.08), WASM peak memory 247.1 MiB, parity −121.0 dB (`1.73e-6`
+  max diff) against native. See [`BENCHMARKS.md`](BENCHMARKS.md),
+  "WASM kernel pass (2026-11-29)".
+
 ## 2026-10-20 — Speed of the WASM kernels
 
 ### Context

@@ -9,5 +9,8 @@ description = "The HTDemucs STFT/iSTFT contract, ported from Wavey's StemSeparat
 [dependencies]
 rustfft.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rustfft = { version = "6", features = ["wasm_simd"] }
+
 [dev-dependencies]
 anyhow.workspace = true

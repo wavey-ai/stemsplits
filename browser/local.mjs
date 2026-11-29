@@ -5,6 +5,23 @@
 // `session.accept_samples` takes them in plan order, as `splitSegments`
 // takes the cloud's responses.
 
+/// True when this JS engine validates WebAssembly relaxed-SIMD (`f32x4.relaxed_madd`).
+/// Supported by Chrome/Edge 114+, Firefox 128+, and Node 20+; returns false on
+/// engines that only support baseline `simd128` (such as Safari/WebKit).
+const RELAXED_SIMD_PROBE = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x08, 0x01, 0x60, 0x03, 0x7b, 0x7b, 0x7b, 0x01, 0x7b,
+    0x03, 0x02, 0x01, 0x00,
+    0x0a, 0x0d, 0x01, 0x0b, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x20, 0x02,
+    0xfd, 0x85, 0x02,
+    0x0b,
+]);
+
+export function supportsRelaxedSimd() {
+    return typeof WebAssembly !== 'undefined' && WebAssembly.validate(RELAXED_SIMD_PROBE);
+}
+
 /// Workers for this device. Each worker holds about 240 MiB of WASM memory,
 /// and more than four workers gave no more speed in a test on an 8-core Mac.
 export function poolSize(nav = globalThis.navigator) {
@@ -51,9 +68,10 @@ export async function loadModel(base, { signal, onProgress = () => {} } = {}) {
 /// The workers take `model.weights` as transfers, so a model from
 /// `loadModel` serves one split.
 export async function splitSegmentsLocal(session, {
-    model, workerUrl, moduleUrl, wasmUrl, workers = poolSize(), signal, onProgress = () => {}, onSamples, from = 0,
+    model, workerUrl, moduleUrl, wasmUrl, relaxedWasmUrl = null, workers = poolSize(), signal, onProgress = () => {}, onSamples, from = 0,
 }) {
     signal?.throwIfAborted();
+    const chosenWasmUrl = relaxedWasmUrl && supportsRelaxedSimd() ? relaxedWasmUrl : wasmUrl;
     const count = session.count();
     const stage = Array.from({ length: count }, (_, index) => index < from ? 'assembled' : 'queued');
     const report = () => {
@@ -102,7 +120,7 @@ export async function splitSegmentsLocal(session, {
             // buffer, with their WASM memory, after the workers end. The last
             // worker takes the model's own buffer, so a phone makes no copy.
             const buffer = position === size - 1 ? weights : weights.slice(0);
-            worker.postMessage({ init: { moduleUrl, wasmUrl, manifest, weights: buffer, digest } }, [buffer]);
+            worker.postMessage({ init: { moduleUrl, wasmUrl: chosenWasmUrl, manifest, weights: buffer, digest } }, [buffer]);
         })));
         weights = null;
         report();

@@ -42,11 +42,14 @@ impl DecLayer {
         compress: usize,
         depth: usize,
     ) -> Result<Self> {
+        let conv_tr_weight = load_matrix(weights, &format!("{prefix}.conv_tr.weight"))
+            .with_context(|| format!("missing weight {prefix}.conv_tr.weight"))?;
+        let conv_tr_cols = conv_tr_weight.as_ref().len() / chin;
+        let conv_tr_weight = conv_tr_weight.pack_for_matmul(chin, conv_tr_cols);
         Ok(Self {
             freq,
             last,
-            conv_tr_weight: load_matrix(weights, &format!("{prefix}.conv_tr.weight"))
-                .with_context(|| format!("missing weight {prefix}.conv_tr.weight"))?,
+            conv_tr_weight,
             conv_tr_bias: load(weights, &format!("{prefix}.conv_tr.bias"))?,
             dconv: DConv::load(weights, &format!("{prefix}.dconv"), chin, compress, depth)?,
             rewrite: ConvWeights::load(weights, &format!("{prefix}.rewrite"))?,

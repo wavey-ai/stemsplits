@@ -90,6 +90,32 @@ The two browsers gave the same 16-bit stems, byte for byte. The sum of the
 browser stems was −31.4 dB from the mix. The sum of the cloud stems for the
 same mix, with Opus in both directions, was −17.6 dB from the mix.
 
+## WASM kernel pass (2026-11-29)
+
+Recorded 2026-11-29 on an Apple M4 Mac (10 cores), in Node v26.13.1 with one
+thread, using the seeded 7.8 s segment of the `segment` example and the 84 MB
+f16 weight bundle. Two interleaved A/B/C rounds measured back-to-back with
+`/usr/bin/time -l`; variance between rounds was under 1%.
+
+| build | load | s/segment | RTF | instructions | cycles | IPC | WASM peak | vs native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| native C (`STEMSPLITS_THREADS=1`) | — | 7.87 s | 1.01 | — | — | — | — | reference |
+| WASM baseline (`b10d463`, `+simd128`) | 0.131 s | 8.21 s | 1.05 | 187.69 B | 33.92 B | 5.53 | 240.4 MiB | 1.82e-6 (−121.4 dB) |
+| WASM `+simd128` (Safari-safe) | 0.056 s | 6.58 s | **0.84** | 149.55 B (−20.3%) | 27.16 B (−19.9%) | 5.51 | 247.1 MiB | 1.61e-6 (−120.9 dB) |
+| WASM `+simd128,+relaxed-simd` | 0.057 s | **4.64 s** | **0.59** | 118.17 B (−37.0%) | 19.45 B (−42.7%) | **6.08** | 247.1 MiB | 1.73e-6 (−121.0 dB) |
+
+- Standard `+simd128` is **1.25× faster** than `b10d463` (crossing below real
+  time on a single core) and stays compatible with Safari/WebKit.
+- `+simd128,+relaxed-simd` is **1.77× faster** than `b10d463` and **1.70×
+  faster** than single-thread native C `kernels/gemm.c` (`-ffp-contract=off`),
+  selected automatically by `supportsRelaxedSimd()` in `browser/local.mjs`
+  when `relaxedWasmUrl` is supplied.
+- Model load drops from 0.131 s to 0.056 s (**2.3× faster**), while WASM
+  linear memory after load stays 90.4 MiB and peak memory after a segment is
+  247.1 MiB (+6.7 MiB vs 240.4 MiB).
+- `.wasm` binary size (`wasm-opt -O`): 662 KB (`b10d463`) → 921 KB (both
+  final builds, with `rustfft`'s `wasm_simd` feature enabled).
+
 ## WASM memory
 
 Recorded 2026-10-20 on an Apple M1 Mac with 8 cores, in Node 26. Other jobs

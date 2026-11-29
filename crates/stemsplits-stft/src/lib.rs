@@ -153,6 +153,34 @@ pub fn forward(
     let mut imaginary = vec![0.0f32; plane];
     for frame in 0..geometry.frames {
         let start = frame * geometry.hop_size;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let zero = f32x4_splat(0.0);
+            let mut sample = 0;
+            // SAFETY: `fft_size` is a multiple of 4 (4096 or 64) and `Complex<f32>` is repr(C) [f32; 2].
+            unsafe {
+                let pp = padded.as_ptr().add(start);
+                let wp = window.as_ptr();
+                let bp = buffer.as_mut_ptr() as *mut f32;
+                while sample + 4 <= geometry.fft_size {
+                    let prod = f32x4_mul(
+                        v128_load(pp.add(sample) as *const v128),
+                        v128_load(wp.add(sample) as *const v128),
+                    );
+                    let c0 = i32x4_shuffle::<0, 4, 1, 5>(prod, zero);
+                    let c1 = i32x4_shuffle::<2, 6, 3, 7>(prod, zero);
+                    v128_store(bp.add(2 * sample) as *mut v128, c0);
+                    v128_store(bp.add(2 * sample + 4) as *mut v128, c1);
+                    sample += 4;
+                }
+            }
+            while sample < geometry.fft_size {
+                buffer[sample] = Complex::new(padded[start + sample] * window[sample], 0.0);
+                sample += 1;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for sample in 0..geometry.fft_size {
             buffer[sample] = Complex::new(padded[start + sample] * window[sample], 0.0);
         }
@@ -185,10 +213,44 @@ pub fn spectral_input(
             .copy_from_slice(&spectrum.imaginary);
     }
     let scale = 1.0 / (geometry.fft_size as f32).sqrt();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let sv = f32x4_splat(scale);
+        let len = output.len();
+        let mut i = 0;
+        // SAFETY: `i + 4 <= len`.
+        unsafe {
+            let p = output.as_mut_ptr();
+            while i + 4 <= len {
+                let v = v128_load(p.add(i) as *const v128);
+                v128_store(p.add(i) as *mut v128, f32x4_mul(v, sv));
+                i += 4;
+            }
+        }
+        while i < len {
+            output[i] *= scale;
+            i += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     for value in output.iter_mut() {
         *value *= scale;
     }
     output
+}
+
+fn inverse_weights(geometry: &Geometry, window: &[f32]) -> Vec<f32> {
+    let total = geometry.inverse_frames();
+    let raw_len = geometry.inverse_raw_len();
+    let mut weights = vec![0.0f32; raw_len];
+    for frame in 0..total {
+        let start = frame * geometry.hop_size;
+        for sample in 0..geometry.fft_size {
+            weights[start + sample] += window[sample] * window[sample];
+        }
+    }
+    weights
 }
 
 /// The inverse transform of one channel's `[bin][frame]` spectrum, trimmed
@@ -201,50 +263,109 @@ pub fn inverse(
     window: &[f32],
     planner: &mut FftPlanner<f32>,
 ) -> Vec<f32> {
+    let weights = inverse_weights(geometry, window);
+    inverse_with_weights(spectrum, geometry, window, &weights, planner)
+}
+
+fn inverse_with_weights(
+    spectrum: &Spectrum,
+    geometry: &Geometry,
+    window: &[f32],
+    weights: &[f32],
+    planner: &mut FftPlanner<f32>,
+) -> Vec<f32> {
     let plane = geometry.bins * geometry.frames;
     assert_eq!(spectrum.real.len(), plane, "spectrum length");
     assert_eq!(spectrum.imaginary.len(), plane, "spectrum length");
-    let total = geometry.inverse_frames();
     let raw_len = geometry.inverse_raw_len();
     let mut output = vec![0.0f32; raw_len];
-    let mut weights = vec![0.0f32; raw_len];
     let fft = planner.plan_fft_inverse(geometry.fft_size);
     let mut scratch = vec![Complex::new(0.0f32, 0.0); fft.get_inplace_scratch_len()];
     let mut buffer = vec![Complex::new(0.0f32, 0.0); geometry.fft_size];
     let normalise = 1.0 / geometry.fft_size as f32;
 
-    for frame in 0..total {
-        for value in buffer.iter_mut() {
-            *value = Complex::new(0.0, 0.0);
-        }
-        // The audio frames sit two positions in; the rest are zero frames that
-        // still contribute their window weight.
-        if frame >= 2 && frame < 2 + geometry.frames {
-            let source = frame - 2;
-            buffer[0] = Complex::new(spectrum.real[source], 0.0);
-            for bin in 1..geometry.bins {
-                let index = bin * geometry.frames + source;
-                let value = Complex::new(spectrum.real[index], spectrum.imaginary[index]);
-                buffer[bin] = value;
-                buffer[geometry.fft_size - bin] = value.conj();
-            }
+    // The two leading and two trailing frames are zero frames; their window
+    // weights are already accumulated in `weights`, and their iFFT is zero.
+    for source in 0..geometry.frames {
+        let frame = source + 2;
+        buffer[0] = Complex::new(spectrum.real[source], 0.0);
+        buffer[geometry.bins] = Complex::new(0.0, 0.0);
+        for bin in 1..geometry.bins {
+            let index = bin * geometry.frames + source;
+            let value = Complex::new(spectrum.real[index], spectrum.imaginary[index]);
+            buffer[bin] = value;
+            buffer[geometry.fft_size - bin] = value.conj();
         }
         fft.process_with_scratch(&mut buffer, &mut scratch);
         let start = frame * geometry.hop_size;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let nv = f32x4_splat(normalise);
+            let mut sample = 0;
+            // SAFETY: `fft_size` is a multiple of 4 and `Complex<f32>` is repr(C) [f32; 2].
+            unsafe {
+                let bp = buffer.as_ptr() as *const f32;
+                let wp = window.as_ptr();
+                let op = output.as_mut_ptr().add(start);
+                while sample + 4 <= geometry.fft_size {
+                    let c0 = v128_load(bp.add(2 * sample) as *const v128);
+                    let c1 = v128_load(bp.add(2 * sample + 4) as *const v128);
+                    let re = i32x4_shuffle::<0, 2, 4, 6>(c0, c1);
+                    let w = v128_load(wp.add(sample) as *const v128);
+                    let val = f32x4_mul(f32x4_mul(re, nv), w);
+                    let cur = v128_load(op.add(sample) as *const v128);
+                    v128_store(op.add(sample) as *mut v128, f32x4_add(cur, val));
+                    sample += 4;
+                }
+            }
+            while sample < geometry.fft_size {
+                let value = buffer[sample].re * normalise * window[sample];
+                output[start + sample] += value;
+                sample += 1;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for sample in 0..geometry.fft_size {
             let value = buffer[sample].re * normalise * window[sample];
             output[start + sample] += value;
-            weights[start + sample] += window[sample] * window[sample];
         }
     }
 
-    for index in 0..raw_len {
+    let trim = geometry.inverse_trim();
+    let end = trim + geometry.segment;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let thresh = f32x4_splat(0.000_000_01);
+        let mut index = trim;
+        // SAFETY: `index + 4 <= end <= raw_len`.
+        unsafe {
+            let op = output.as_mut_ptr();
+            let wp = weights.as_ptr();
+            while index + 4 <= end {
+                let w = v128_load(wp.add(index) as *const v128);
+                let mask = f32x4_gt(w, thresh);
+                let cur = v128_load(op.add(index) as *const v128);
+                let div = f32x4_div(cur, w);
+                v128_store(op.add(index) as *mut v128, v128_bitselect(div, cur, mask));
+                index += 4;
+            }
+        }
+        while index < end {
+            if weights[index] > 0.000_000_01 {
+                output[index] /= weights[index];
+            }
+            index += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for index in trim..end {
         if weights[index] > 0.000_000_01 {
             output[index] /= weights[index];
         }
     }
-    let trim = geometry.inverse_trim();
-    output[trim..(trim + geometry.segment)].to_vec()
+    output[trim..end].to_vec()
 }
 
 /// A forward/inverse pair bound to one geometry, holding the window and FFT
@@ -252,14 +373,18 @@ pub fn inverse(
 pub struct Stft {
     geometry: Geometry,
     window: Vec<f32>,
+    inv_weights: Vec<f32>,
     planner: FftPlanner<f32>,
 }
 
 impl Stft {
     pub fn new(geometry: Geometry) -> Self {
+        let window = hann(geometry.fft_size);
+        let inv_weights = inverse_weights(&geometry, &window);
         Self {
             geometry,
-            window: hann(geometry.fft_size),
+            window,
+            inv_weights,
             planner: FftPlanner::new(),
         }
     }
@@ -281,7 +406,13 @@ impl Stft {
     }
 
     pub fn inverse(&mut self, spectrum: &Spectrum) -> Vec<f32> {
-        inverse(spectrum, &self.geometry, &self.window, &mut self.planner)
+        inverse_with_weights(
+            spectrum,
+            &self.geometry,
+            &self.window,
+            &self.inv_weights,
+            &mut self.planner,
+        )
     }
 }
 

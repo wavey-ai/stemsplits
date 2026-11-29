@@ -162,8 +162,7 @@ impl HtDemucs {
             .forward(saved_t.last().expect("time encoder output"));
         let (transformed_x, transformed_t) = self.transformer.forward(x, xt);
         lap("transformer");
-        let mut x = upsample(&self.channel_downsampler, &transformed_x);
-        drop(transformed_x);
+        let mut x = upsample_owned(&self.channel_downsampler, transformed_x);
         let mut xt = self.channel_downsampler_t.forward(&transformed_t);
         drop(transformed_t);
         for index in 0..self.decoders.len() {
@@ -215,6 +214,18 @@ fn upsample(conv: &ChannelConv, x: &Tensor) -> Tensor {
     let frequency = x.dim(2);
     let time = x.dim(3);
     let flat = Tensor::new(vec![batch, channels, frequency * time], x.data.clone());
+    let out = conv.forward(&flat);
+    drop(flat);
+    Tensor::new(vec![batch, conv.out_channels(), frequency, time], out.data)
+}
+
+/// Same as `upsample`, consuming `x` without cloning its buffer.
+fn upsample_owned(conv: &ChannelConv, x: Tensor) -> Tensor {
+    let batch = x.dim(0);
+    let channels = x.dim(1);
+    let frequency = x.dim(2);
+    let time = x.dim(3);
+    let flat = Tensor::new(vec![batch, channels, frequency * time], x.data);
     let out = conv.forward(&flat);
     drop(flat);
     Tensor::new(vec![batch, conv.out_channels(), frequency, time], out.data)

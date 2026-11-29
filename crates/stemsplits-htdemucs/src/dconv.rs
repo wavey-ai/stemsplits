@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::ops::{add_scaled, gelu, glu, group_norm, ConvWeights};
+use crate::ops::{add_scaled_glu, gelu, group_norm, ConvWeights};
 use crate::tensor::Tensor;
 use stemsplits_model::Weights;
 
@@ -80,8 +80,7 @@ impl DConv {
     /// `x` is `[N, C, T]`. Each layer adds its residual to `x` in place.
     pub fn forward(&self, mut x: Tensor) -> Tensor {
         for layer in &self.layers {
-            let residual = layer.residual(&x);
-            add_scaled(&mut x, &residual, &layer.scale);
+            layer.add_residual(&mut x);
         }
         x
     }
@@ -113,7 +112,7 @@ impl DConv {
 }
 
 impl DConvLayer {
-    fn residual(&self, x: &Tensor) -> Tensor {
+    fn add_residual(&self, x: &mut Tensor) {
         // kernel 3, so `dilation * (kernel // 2)` is just the dilation.
         let padding = self.dilation;
         let y = self
@@ -124,7 +123,7 @@ impl DConvLayer {
         let z = self.conv2.conv1d(&y, 1, 1, (0, 0), 1);
         drop(y);
         let z = group_norm(z, 1, &self.norm2_weight, &self.norm2_bias, NORM_EPS);
-        glu(z)
+        add_scaled_glu(x, &z, &self.scale);
     }
 }
 

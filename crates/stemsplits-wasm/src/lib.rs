@@ -49,10 +49,13 @@ impl Separator {
     /// Separates one segment. The result is drums, bass, other and vocals,
     /// each as left then right, one after the other.
     pub fn separate(&mut self, left: &[f32], right: &[f32]) -> Vec<f32> {
-        separate_segment(&self.model, left, right, &mut self.stft)
-            .into_iter()
-            .flat_map(|[l, r]| l.into_iter().chain(r))
-            .collect()
+        let stems = separate_segment(&self.model, left, right, &mut self.stft);
+        let mut out = Vec::with_capacity(stems.len() * 2 * left.len());
+        for [l, r] in stems {
+            out.extend_from_slice(&l);
+            out.extend_from_slice(&r);
+        }
+        out
     }
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { splitSegmentsLocal } from './local.mjs';
+import { splitSegmentsLocal, supportsRelaxedSimd } from './local.mjs';
 
 /// A model worker that answers at once. `postMessage` transfers what the
 /// page transfers, so a transferred buffer is detached as in a browser.
@@ -59,4 +59,23 @@ test('A split from a later segment separates only the segments from there', asyn
     });
     assert.deepEqual(FakeWorker.posts.filter(post => !post.data.init).map(post => post.data.index), [3, 4]);
     assert.deepEqual(received, [[3, 30, 3], [4, 40, 4]]);
+});
+
+test('Uses relaxedWasmUrl when relaxed-simd is supported', async () => {
+    globalThis.Worker = FakeWorker;
+    FakeWorker.posts = [];
+    const session = {
+        count: () => 1,
+        segment: index => new Float32Array([index, index]),
+        accept_samples: (index, samples) => samples,
+    };
+    await splitSegmentsLocal(session, {
+        model: { manifest: '{}', weights: new ArrayBuffer(4), digest: 'digest' },
+        workerUrl: 'model.worker.mjs', moduleUrl: 'module.js',
+        wasmUrl: 'simd128.wasm', relaxedWasmUrl: 'relaxed.wasm',
+        workers: 1,
+        onSamples: () => {},
+    });
+    const init = FakeWorker.posts.find(post => post.data.init);
+    assert.equal(init.data.init.wasmUrl, supportsRelaxedSimd() ? 'relaxed.wasm' : 'simd128.wasm');
 });

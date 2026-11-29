@@ -342,12 +342,52 @@ fn attention(q: Tensor, kv: Option<Tensor>, weights: &AttentionWeights, heads: u
     // Multiples of four preserve the GEMM row groups and scalar remainder.
     const QUERY_TILE: usize = 64;
     let mut scores = vec![0.0f32; queries.min(QUERY_TILE) * keys];
-    let mut keys_transposed = vec![0.0f32; head_dim * keys];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let use_prepacked =
+        queries.is_multiple_of(4) && keys.is_multiple_of(16) && head_dim.is_multiple_of(16);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let mut k_packed = if use_prepacked {
+        vec![0.0f32; head_dim * keys]
+    } else {
+        Vec::new()
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let mut v_packed = if use_prepacked {
+        vec![0.0f32; keys * head_dim]
+    } else {
+        Vec::new()
+    };
+    let mut keys_transposed = {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if use_prepacked {
+            Vec::new()
+        } else {
+            vec![0.0f32; head_dim * keys]
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        vec![0.0f32; head_dim * keys]
+    };
     for head in 0..batch * heads {
         let q_head = &q_proj[head * queries * head_dim..(head + 1) * queries * head_dim];
         let k_head = &k_proj[head * keys * head_dim..(head + 1) * keys * head_dim];
         let v_head = &v_proj[head * keys * head_dim..(head + 1) * keys * head_dim];
         let out = &mut head_output[head * queries * head_dim..(head + 1) * queries * head_dim];
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if use_prepacked {
+            pack_k_transposed_16(k_head, &mut k_packed, keys, head_dim);
+            pack_v_16(v_head, &mut v_packed, keys, head_dim);
+            attention_head_prepacked(
+                q_head,
+                &k_packed,
+                &v_packed,
+                out,
+                &mut scores,
+                keys,
+                head_dim,
+            );
+            continue;
+        }
 
         // Transpose the keys so the scores matmul is the vectorisable form.
         for key in 0..keys {
@@ -365,12 +405,132 @@ fn attention(q: Tensor, kv: Option<Tensor>, weights: &AttentionWeights, heads: u
             head_dim,
         );
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    drop((k_packed, v_packed));
     drop((q_proj, k_proj, v_proj, scores, keys_transposed));
 
     let merged = from_heads(&head_output, batch, heads, queries, head_dim);
     drop(head_output);
     let attended = Tensor::new(vec![batch, queries, dim], merged);
     weights.output.forward(&attended)
+}
+
+/// Packs `k_head` `[keys, head_dim]` directly into transposed `[keys / 16, head_dim, 16]`
+/// panels for `gemm_f32_prepacked`, using 4x4 SIMD transposes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_k_transposed_16(k_head: &[f32], k_packed: &mut [f32], keys: usize, head_dim: usize) {
+    use core::arch::wasm32::*;
+    let panels = keys / 16;
+    // SAFETY: keys % 16 == 0, head_dim % 16 == 0, and buffer sizes match.
+    unsafe {
+        let src_base = k_head.as_ptr();
+        let dst_base = k_packed.as_mut_ptr();
+        for q in 0..panels {
+            let panel_dst = dst_base.add(q * head_dim * 16);
+            for grp in 0..4 {
+                let k0 = src_base.add((q * 16 + grp * 4) * head_dim);
+                let k1 = k0.add(head_dim);
+                let k2 = k1.add(head_dim);
+                let k3 = k2.add(head_dim);
+                let mut d = 0;
+                while d < head_dim {
+                    let r0 = v128_load(k0.add(d) as *const v128);
+                    let r1 = v128_load(k1.add(d) as *const v128);
+                    let r2 = v128_load(k2.add(d) as *const v128);
+                    let r3 = v128_load(k3.add(d) as *const v128);
+                    let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
+                    let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
+                    let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
+                    let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
+                    let c0 = i32x4_shuffle::<0, 1, 4, 5>(t0, t2);
+                    let c1 = i32x4_shuffle::<2, 3, 6, 7>(t0, t2);
+                    let c2 = i32x4_shuffle::<0, 1, 4, 5>(t1, t3);
+                    let c3 = i32x4_shuffle::<2, 3, 6, 7>(t1, t3);
+                    v128_store(panel_dst.add(d * 16 + grp * 4) as *mut v128, c0);
+                    v128_store(panel_dst.add((d + 1) * 16 + grp * 4) as *mut v128, c1);
+                    v128_store(panel_dst.add((d + 2) * 16 + grp * 4) as *mut v128, c2);
+                    v128_store(panel_dst.add((d + 3) * 16 + grp * 4) as *mut v128, c3);
+                    d += 4;
+                }
+            }
+        }
+    }
+}
+
+/// Packs `v_head` `[keys, head_dim]` into `[head_dim / 16, keys, 16]` panels.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_v_16(v_head: &[f32], v_packed: &mut [f32], keys: usize, head_dim: usize) {
+    use core::arch::wasm32::*;
+    let panels = head_dim / 16;
+    // SAFETY: head_dim % 16 == 0 and buffer sizes match.
+    unsafe {
+        let src_base = v_head.as_ptr();
+        let dst_base = v_packed.as_mut_ptr();
+        for q in 0..panels {
+            let mut src = src_base.add(q * 16);
+            let mut dst = dst_base.add(q * keys * 16);
+            for _ in 0..keys {
+                v128_store(dst as *mut v128, v128_load(src as *const v128));
+                v128_store(
+                    dst.add(4) as *mut v128,
+                    v128_load(src.add(4) as *const v128),
+                );
+                v128_store(
+                    dst.add(8) as *mut v128,
+                    v128_load(src.add(8) as *const v128),
+                );
+                v128_store(
+                    dst.add(12) as *mut v128,
+                    v128_load(src.add(12) as *const v128),
+                );
+                src = src.add(head_dim);
+                dst = dst.add(16);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn attention_head_prepacked(
+    q: &[f32],
+    k_packed: &[f32],
+    v_packed: &[f32],
+    out: &mut [f32],
+    scores: &mut [f32],
+    keys: usize,
+    head_dim: usize,
+) {
+    let rows_per_tile = scores.len() / keys;
+    for (query, output) in q
+        .chunks(rows_per_tile * head_dim)
+        .zip(out.chunks_mut(rows_per_tile * head_dim))
+    {
+        let rows = query.len() / head_dim;
+        let scores = &mut scores[..rows * keys];
+        // SAFETY: shapes are verified by `use_prepacked` and chunk lengths.
+        unsafe {
+            crate::matmul::simd128::gemm_f32_prepacked(
+                query.as_ptr(),
+                k_packed.as_ptr(),
+                scores.as_mut_ptr(),
+                rows,
+                head_dim,
+                keys,
+            );
+        }
+        softmax_rows(scores, keys);
+        // SAFETY: shapes are verified by `use_prepacked` and chunk lengths.
+        unsafe {
+            crate::matmul::simd128::gemm_f32_prepacked(
+                scores.as_ptr(),
+                v_packed.as_ptr(),
+                output.as_mut_ptr(),
+                rows,
+                keys,
+                head_dim,
+            );
+        }
+    }
 }
 
 fn attention_head(
@@ -395,9 +555,110 @@ fn attention_head(
     }
 }
 
+/// Softmax of each row of `scores` in place. Each row subtracts its maximum,
+/// exponentiates with SIMD128 `exp4_nonpos`, sums in 4 lanes, and multiplies
+/// by `1 / sum`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn softmax_rows(scores: &mut [f32], keys: usize) {
+    use core::arch::wasm32::*;
+    for row in scores.chunks_mut(keys) {
+        let max = row_max_simd(row);
+        let mv = f32x4_splat(max);
+        let mut s0 = f32x4_splat(0.0);
+        let mut s1 = f32x4_splat(0.0);
+        let mut i = 0;
+        // SAFETY: loop bounds guarantee valid 128-bit accesses inside `row`.
+        unsafe {
+            let p = row.as_mut_ptr();
+            while i + 8 <= keys {
+                let e0 = crate::ops::exp4_nonpos(f32x4_sub(v128_load(p.add(i) as *const v128), mv));
+                let e1 =
+                    crate::ops::exp4_nonpos(f32x4_sub(v128_load(p.add(i + 4) as *const v128), mv));
+                v128_store(p.add(i) as *mut v128, e0);
+                v128_store(p.add(i + 4) as *mut v128, e1);
+                s0 = f32x4_add(s0, e0);
+                s1 = f32x4_add(s1, e1);
+                i += 8;
+            }
+            if i + 4 <= keys {
+                let e0 = crate::ops::exp4_nonpos(f32x4_sub(v128_load(p.add(i) as *const v128), mv));
+                v128_store(p.add(i) as *mut v128, e0);
+                s0 = f32x4_add(s0, e0);
+                i += 4;
+            }
+        }
+        let s = f32x4_add(s0, s1);
+        let mut sum = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
+            + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
+        while i < keys {
+            let e = crate::ops::exp(row[i] - max);
+            row[i] = e;
+            sum += e;
+            i += 1;
+        }
+        let inv = 1.0 / sum;
+        let iv = f32x4_splat(inv);
+        let mut j = 0;
+        // SAFETY: loop bounds guarantee valid 128-bit accesses inside `row`.
+        unsafe {
+            let p = row.as_mut_ptr();
+            while j + 8 <= keys {
+                let v0 = v128_load(p.add(j) as *const v128);
+                let v1 = v128_load(p.add(j + 4) as *const v128);
+                v128_store(p.add(j) as *mut v128, f32x4_mul(v0, iv));
+                v128_store(p.add(j + 4) as *mut v128, f32x4_mul(v1, iv));
+                j += 8;
+            }
+            if j + 4 <= keys {
+                let v0 = v128_load(p.add(j) as *const v128);
+                v128_store(p.add(j) as *mut v128, f32x4_mul(v0, iv));
+                j += 4;
+            }
+        }
+        while j < keys {
+            row[j] *= inv;
+            j += 1;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn row_max_simd(row: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+    let mut m0 = f32x4_splat(f32::MIN);
+    let mut m1 = f32x4_splat(f32::MIN);
+    let mut i = 0;
+    let len = row.len();
+    // SAFETY: bounds checked by loop conditions.
+    unsafe {
+        let p = row.as_ptr();
+        while i + 8 <= len {
+            m0 = f32x4_pmax(m0, v128_load(p.add(i) as *const v128));
+            m1 = f32x4_pmax(m1, v128_load(p.add(i + 4) as *const v128));
+            i += 8;
+        }
+        if i + 4 <= len {
+            m0 = f32x4_pmax(m0, v128_load(p.add(i) as *const v128));
+            i += 4;
+        }
+    }
+    let m = f32x4_pmax(m0, m1);
+    let mut max = f32x4_extract_lane::<0>(m)
+        .max(f32x4_extract_lane::<1>(m))
+        .max(f32x4_extract_lane::<2>(m))
+        .max(f32x4_extract_lane::<3>(m));
+    while i < len {
+        max = max.max(row[i]);
+        i += 1;
+    }
+    max
+}
+
 /// Softmax of each row of `scores` in place. Each row subtracts its
 /// maximum, sums its exponentials in column order and divides by the sum.
 /// Four rows run side by side, so the four sums do not wait on each other.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn softmax_rows(scores: &mut [f32], keys: usize) {
     let mut groups = scores.chunks_exact_mut(4 * keys);
     for group in &mut groups {
@@ -434,6 +695,7 @@ fn softmax_rows(scores: &mut [f32], keys: usize) {
 
 /// `exp(value - maximum)` over a row. The maximum of a set does not depend
 /// on the order of comparison, so it is taken over four lanes.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn shift_and_exp(row: &mut [f32]) {
     let mut lanes = [f32::MIN; 4];
     let mut chunks = row.chunks_exact(4);
@@ -575,12 +837,17 @@ fn unarrange_time(tokens: &Tensor, batch: usize, channels: usize, time: usize) -
 /// `create_sin_embedding`: `[T, 1, C]`, cosine half then sine half.
 fn sin_embedding_1d(time: usize, dim: usize, max_period: f32) -> Tensor {
     let half = dim / 2;
+    let denom: Vec<f32> = (0..half)
+        .map(|i| max_period.powf(i as f32 / (half - 1) as f32))
+        .collect();
     let mut output = Tensor::zeros(vec![1, time, dim]);
     for t in 0..time {
-        for i in 0..half {
-            let angle = t as f32 / max_period.powf(i as f32 / (half - 1) as f32);
-            output.data[t * dim + i] = angle.cos();
-            output.data[t * dim + half + i] = angle.sin();
+        let tf = t as f32;
+        let row = &mut output.data[t * dim..(t + 1) * dim];
+        for (i, &d) in denom.iter().enumerate() {
+            let angle = tf / d;
+            row[i] = angle.cos();
+            row[half + i] = angle.sin();
         }
     }
     output
@@ -596,20 +863,31 @@ fn sin_embedding_2d(dim: usize, frequency: usize, time: usize, max_period: f32) 
         .map(|i| (-((2 * i) as f32) * log_period).exp())
         .collect();
 
+    let mut freq_half = vec![0.0f32; frequency * half];
+    for f in 0..frequency {
+        let ff = f as f32;
+        let dst = &mut freq_half[f * half..(f + 1) * half];
+        for (i, &term) in div_term.iter().enumerate() {
+            let angle = ff * term;
+            dst[2 * i] = angle.sin();
+            dst[2 * i + 1] = angle.cos();
+        }
+    }
+
+    let mut time_row = vec![0.0f32; half];
     let mut output = Tensor::zeros(vec![1, time * frequency, dim]);
     for t in 0..time {
+        let tf = t as f32;
+        for (i, &term) in div_term.iter().enumerate() {
+            let angle = tf * term;
+            time_row[2 * i] = angle.sin();
+            time_row[2 * i + 1] = angle.cos();
+        }
         for f in 0..frequency {
             let token = t * frequency + f;
-            for (i, &term) in div_term.iter().enumerate() {
-                // time axis occupies the first `half` channels
-                let angle = t as f32 * term;
-                output.data[token * dim + 2 * i] = angle.sin();
-                output.data[token * dim + 2 * i + 1] = angle.cos();
-                // frequency axis occupies the second `half`
-                let angle = f as f32 * term;
-                output.data[token * dim + half + 2 * i] = angle.sin();
-                output.data[token * dim + half + 2 * i + 1] = angle.cos();
-            }
+            let dst = &mut output.data[token * dim..(token + 1) * dim];
+            dst[..half].copy_from_slice(&time_row);
+            dst[half..].copy_from_slice(&freq_half[f * half..(f + 1) * half]);
         }
     }
     output
